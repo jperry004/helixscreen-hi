@@ -11,6 +11,9 @@
          styles below select on it: a state-selected style outranks the local
          attributes the base layout sets (ui_card pads itself locally). -->
     <subject_expr name="controls_micro" expr="ui_breakpoint eq 0 and ui_is_portrait eq 0 and ui_is_ultrawide eq 0"/>
+    <!-- Creality Hi build: 240x320 (micro portrait). The cards stack full width in a
+         scrolling column instead of sharing rows (state user_4). -->
+    <subject_expr name="controls_hi" expr="ui_breakpoint eq 0 and ui_is_portrait eq 1"/>
   </subjects>
   <styles>
     <!-- Motion goes inline where the position row is too short to stack -->
@@ -69,6 +72,13 @@
            flex_grow="0"/>
     <style name="fan_readout_micro" width="80%" text_align="right"/>
     <style name="home_label_micro" min_width="0"/>
+    <!-- 240x320 overrides, applied in state user_4 (see controls_hi) -->
+    <style name="root_hi" pad_all="#space_xs" pad_gap="#space_xs"/>
+    <style name="row_hi" height="content" flex_flow="column" pad_gap="#space_xs" flex_grow="0"/>
+    <style name="cell_hi" width="100%" height="112" flex_grow="0"/>
+    <style name="cell_tall_hi" width="100%" height="128" flex_grow="0"/>
+    <style name="card_hi" width="100%" height="124" flex_grow="0" pad_all="#space_xs"/>
+    <style name="card_content_hi" width="100%" height="content" min_height="112" flex_grow="0" pad_all="#space_xs" pad_gap="#space_xs"/>
     <!-- A state style would outrank the button's pressed and disabled looks, so
          the unhomed colour switches by condition instead -->
     <style name="home_btn_unhomed_micro" bg_color="#card_bg"/>
@@ -102,6 +112,9 @@
             flex_flow="column" style_pad_gap="#space_md" scrollable="false">
       <bind_state_if cond="controls_micro eq 1" state="user_3"/>
       <style name="root_micro" selector="user_3"/>
+      <bind_state_if cond="controls_hi eq 1" state="user_4"/>
+      <style name="root_hi" selector="user_4"/>
+      <bind_flag_if cond="controls_hi eq 1" flag="scrollable"/>
       <!-- Row 1: Position card | Temps + Cooling (styles above pick the axis per orientation) -->
       <!-- An explicit height instead of flex-grow avoids the LVGL hidden-object bug -->
       <lv_obj width="100%" style_pad_all="0" style_pad_gap="#space_md" scrollable="false">
@@ -109,10 +122,14 @@
         <bind_style_if_eq name="top_row_portrait" subject="ui_is_portrait" ref_value="1"/>
         <bind_state_if cond="controls_micro eq 1" state="user_3"/>
         <style name="top_row_micro" selector="user_3"/>
+        <bind_state_if cond="controls_hi eq 1" state="user_4"/>
+        <style name="row_hi" selector="user_4"/>
         <!-- Card 1: Position (Toolhead Position + Motion) -->
         <lv_obj width="40%" style_pad_all="0" scrollable="false">
           <bind_style_if_eq name="top_card_landscape" subject="ui_is_portrait" ref_value="0"/>
           <bind_style_if_eq name="top_card_half" subject="ui_is_portrait" ref_value="1"/>
+          <bind_state_if cond="controls_hi eq 1" state="user_4"/>
+          <style name="cell_hi" selector="user_4"/>
           <ui_card name="card_position"
                    width="100%" height="100%" flex_flow="column" style_flex_main_place="space_between"
                    style_radius="#border_radius" style_pad_all="#space_sm" scrollable="false" clickable="true">
@@ -286,6 +303,8 @@
         <lv_obj width="40%" style_pad_all="0" scrollable="false">
           <bind_style_if_eq name="top_card_landscape" subject="ui_is_portrait" ref_value="0"/>
           <bind_style_if_eq name="top_card_half" subject="ui_is_portrait" ref_value="1"/>
+          <bind_state_if cond="controls_hi eq 1" state="user_4"/>
+          <style name="cell_hi" selector="user_4"/>
           <ui_card name="card_temperatures"
                    width="100%" height="100%" flex_flow="column" style_flex_main_place="space_between"
                    style_pad_gap="#space_xxs" style_flex_cross_place="center" style_radius="#border_radius"
@@ -380,6 +399,8 @@
         <lv_obj width="100%" style_pad_all="0" scrollable="false">
           <bind_style_if_eq name="top_card_landscape" subject="ui_is_portrait" ref_value="0"/>
           <bind_style_if_eq name="top_card_full" subject="ui_is_portrait" ref_value="1"/>
+          <bind_state_if cond="controls_hi eq 1" state="user_4"/>
+          <style name="cell_tall_hi" selector="user_4"/>
           <ui_card name="card_cooling"
                    width="100%" height="100%" flex_flow="column" style_flex_main_place="start"
                    style_flex_cross_place="center" style_radius="#border_radius" style_pad_all="#space_sm"
@@ -456,12 +477,16 @@
       <lv_obj width="100%" flex_grow="1" style_pad_all="0" flex_flow="row" style_pad_gap="#space_md" scrollable="false">
         <bind_state_if cond="controls_micro eq 1" state="user_3"/>
         <style name="gap_micro" selector="user_3"/>
+        <bind_state_if cond="controls_hi eq 1" state="user_4"/>
+        <style name="row_hi" selector="user_4"/>
         <!-- Card 4: Calibration & Tools (50% width, 3x2 grid) -->
         <ui_card name="card_calibration"
                  width="0" height="100%" flex_grow="3" flex_flow="column" style_flex_main_place="start"
                  style_radius="#border_radius" style_pad_all="#space_sm" style_pad_gap="#space_xs" scrollable="false">
           <bind_state_if cond="controls_micro eq 1" state="user_3"/>
           <style name="calib_card_micro" selector="user_3"/>
+          <bind_state_if cond="controls_hi eq 1" state="user_4"/>
+          <style name="card_hi" selector="user_4"/>
           <!-- Header Row -->
           <lv_obj width="100%"
                   height="content" style_pad_all="0" scrollable="false" flex_flow="row" style_flex_cross_place="center"
@@ -537,6 +562,8 @@
                  style_radius="#border_radius" style_pad_all="#space_sm" scrollable="false">
           <bind_state_if cond="controls_micro eq 1" state="user_3"/>
           <style name="card_micro" selector="user_3"/>
+          <bind_state_if cond="controls_hi eq 1" state="user_4"/>
+          <style name="card_content_hi" selector="user_4"/>
           <!-- Header (hidden when 2 rows of macro buttons visible to save space,
                except at 480x272, which keeps it) -->
           <lv_obj flex_flow="row"
