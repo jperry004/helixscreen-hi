@@ -145,16 +145,17 @@ jobs:
           cp build/k2/bin/helix-verify verify-bins/helix-verify-k2/
           scripts/helix-verify-pins.sh verify-bins > verify-pins.txt
           make release-k2 HELIX_VERIFY_PINS=verify-pins.txt
+          cp releases/helixscreen-k2.zip releases/helixscreen-hi-1.2.zip
           ls -l releases/
       - uses: actions/upload-artifact@v7
         with:
-          name: helixscreen-k2
-          path: releases/helixscreen-k2.zip
+          name: helixscreen-hi-1.2
+          path: releases/helixscreen-hi-1.2.zip
           retention-days: 30
       - name: Publish the package to the ci-k2 branch
         run: |
           set -e
-          mkdir -p /tmp/pub && cp releases/helixscreen-k2.zip /tmp/pub/
+          mkdir -p /tmp/pub && cp releases/helixscreen-hi-1.2.zip /tmp/pub/
           echo "${GITHUB_SHA}" > /tmp/pub/SOURCE_SHA
           cd /tmp/pub && git init -q && git checkout -q -b ci-k2
           git config user.name "hi-build" && git config user.email "hi-build@users.noreply.github.com"
