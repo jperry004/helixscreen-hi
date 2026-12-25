@@ -1,0 +1,338 @@
+# shellcheck shell=bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Sourced by scripts/quality-checks.sh, which owns the run state this reads
+# (STAGED_ONLY, AUTO_FIX, FILES, QC_TMP, ...) and reads the QC_TRIGGER_<gate>
+# assignment through qc_trigger_re.
+# shellcheck disable=SC2034,SC2154
+
+# Declarative UI and source-shape hard gates: required names, guarded
+# queue_update, gcode error ownership, timer cancels, X11 macros, clang/GCC
+# divergence, source rules, 64-bit off_t sites, target overrides, the
+# platform manifest (advisory) and guarded ThumbnailCache access. Imperative
+# UI, orphan subjects, overlay boilerplate, raw widget pointers and comment
+# SHAs are design ratchets: qc_design_ratchets warns on them.
+# True when the caller has said this tree cannot answer the clang question. The
+# gate derives its repo root from its own location and needs a compile database
+# there; the pre-push isolated checkout has neither, and refusing to report green
+# off an unbuilt tree is correct, so the caller re-asks where a database exists.
+qc_clang_divergence_deferred() {
+  [ -n "${HELIX_QC_SKIP_CLANG_DIVERGENCE:-}" ]
+}
+
+qc_decl_ui() {
+  local EXIT_CODE=0
+SECTION_START=$(date +%s)
+echo -n "🔎 Checking find_required() names exist in every layout variant..."
+# find_required() aborts a --test run on a missing name, but only on paths the
+# run reaches; this covers every literal statically, in every variant chain.
+if python3 scripts/check_required_names.py --baseline scripts/required_names_baseline.txt \
+    >/tmp/required_names.out 2>&1; then
+  section_time $SECTION_START
+  echo ""
+  tail -1 /tmp/required_names.out
+else
+  section_time $SECTION_START
+  echo ""
+  cat /tmp/required_names.out
+  EXIT_CODE=1
+fi
+
+echo ""
+
+SECTION_START=$(date +%s)
+echo -n "🧵 Checking queue_update() never captures a raw this..."
+
+# The ratchet has reached zero (#1165) — every queue_update() in src/ now routes
+# through an AsyncLifetimeGuard, so this is a hard gate, not a baseline.
+# queue_update([this, ...]) runs at the next drain whether or not the owner is
+# still alive; if the body touches a member lv_subject_t, lv_subject_notify walks
+# a freed observer list (#1146, #1165). Keep it at 0: guard new sites with
+# lifetime_.bg_cb() / tok.defer(), or annotate a genuine exception with
+# // QUEUE_RAW_THIS_OK: <reason>.
+#
+# Pre-commit: scan the staged blob for each changed source, not the dirty
+# working tree - a violation staged and then reverted on disk must still
+# fail. A hard gate at 0 stays sound under a partial (staged-file) scan:
+# any hit is real regardless of scope. CI and manual runs use the
+# whole-working-tree scan (no flag).
+if [ "$STAGED_ONLY" = true ]; then
+  RAW_THIS_ARGS="--staged-only"
+else
+  RAW_THIS_ARGS=""
+fi
+# shellcheck disable=SC2086
+if python3 scripts/check_raw_this_queue_update.py $RAW_THIS_ARGS --max-allowed 0 --summary >/tmp/raw_this_qu.out 2>&1; then
+  section_time $SECTION_START
+  echo ""
+  tail -1 /tmp/raw_this_qu.out
+else
+  section_time $SECTION_START
+  echo ""
+  cat /tmp/raw_this_qu.out
+  echo "   Run: python3 scripts/check_raw_this_queue_update.py --list"
+  echo "   Guard with lifetime_.bg_cb() / tok.defer(); see docs/devel/THREADING.md §2."
+  EXIT_CODE=1
+fi
+
+echo ""
+
+SECTION_START=$(date +%s)
+echo -n "⏱️  Checking gcode error ownership..."
+
+# Hard gate at zero. execute_gcode's caller_surfaces_errors means "my on_error
+# actually SHOWS a human something". Claiming it falsely makes the request
+# tracker record the rejection for cross-channel dedup, and GcodeErrorRouter
+# then suppresses its own report of Klipper's `!!` broadcast — so a failed
+# macro is reported by NOBODY. It is invisible in review because the call site
+# looks handled: there IS an error callback, it just writes to a log. Pass
+# caller_surfaces_errors=false on a log-only callback, or annotate a genuine
+# exception with // ERROR_OWNERSHIP_OK: <reason>. See include/rpc_error_policy.h.
+if python3 scripts/check_gcode_error_ownership.py --max-allowed 0 --summary \
+    >/tmp/gcode_err_own.out 2>&1; then
+  section_time $SECTION_START
+  echo ""
+  tail -1 /tmp/gcode_err_own.out
+else
+  section_time $SECTION_START
+  echo ""
+  cat /tmp/gcode_err_own.out
+  echo "   Run: python3 scripts/check_gcode_error_ownership.py --list"
+  echo "   A log-only error callback must pass caller_surfaces_errors=false."
+  EXIT_CODE=1
+fi
+
+echo ""
+
+SECTION_START=$(date +%s)
+echo -n "⏱️  Checking timer destructor cancels..."
+
+# Ratcheting baseline. A raw lv_timer_t* cancelled only in cleanup()/stop_*()
+# stays armed on any teardown that destroys the owner without that call, and
+# StaticPanelRegistry::destroy_all() runs BEFORE lv_deinit() — so the callback
+# fires into a freed `this` (#1173, twice: the wizard auto-probe timer and the
+# PID ETA tick). The check is transitive, so a destructor that reaches the
+# cancel through cleanup()/detach()/deinit_subjects() passes. Timers whose
+# callback is LifetimeToken-guarded or routed through a singleton accessor are
+# safe by another mechanism — annotate those `// TIMER_DTOR_OK: <reason>`.
+if python3 scripts/check_timer_destructor_cancel.py --max-allowed 0 >/tmp/timer_dtor.out 2>&1; then
+  section_time $SECTION_START
+  echo ""
+  tail -1 /tmp/timer_dtor.out
+else
+  section_time $SECTION_START
+  echo ""
+  cat /tmp/timer_dtor.out
+  echo "   Run: python3 scripts/check_timer_destructor_cancel.py --list"
+  echo "   Cancel from the destructor via lv_timer_cancel_safe(); see .claude/rules/threading.md (rule 5)."
+  EXIT_CODE=1
+fi
+
+echo ""
+
+SECTION_START=$(date +%s)
+echo -n "🪟 Checking X11 macro collisions..."
+
+# X11's <X.h> defines None, Success, Above and friends as bare macros. SDL's
+# Linux headers reach X.h through GL, so an identifier sharing one of those
+# names preprocesses into a numeric constant in any TU that reaches SDL - and
+# only there. Our own SDL is built without X11, so no local build reproduces
+# it; it surfaces only on the x86_64 Debian and Raspberry Pi CI jobs, whose
+# SDL does reach X11 (e.g. a symbol like InvalidationScope::None colliding
+# with X11's None).
+# Annotate a deliberate one `// X11_MACRO_OK: <reason>`.
+if python3 scripts/check_x11_macro_collisions.py --max-allowed 0 >/tmp/x11_macros.out 2>&1; then
+  section_time $SECTION_START
+  echo ""
+  tail -1 /tmp/x11_macros.out
+else
+  section_time $SECTION_START
+  echo ""
+  cat /tmp/x11_macros.out
+  echo "   Rename the identifier; X11's macro always wins."
+  EXIT_CODE=1
+fi
+
+echo ""
+
+SECTION_START=$(date +%s)
+echo -n "🐉 Checking clang/GCC divergence..."
+
+# Deliberately NOT in --staged-only: this is seconds per TU, and a changed header
+# fans out to every TU that includes it (json_utils.h reaches 29), which is too
+# slow to sit on every commit. pre-push runs this file in full mode, so the class
+# is still caught before anything leaves the machine - just not on each commit.
+# Its isolated checkout has no compile database of its own, so it defers this
+# gate and re-asks it in the tree that has one.
+#
+# The class: CI's Ubuntu job compiles with clang and -Werror while every build
+# here uses g++, so GCC accepting a comparison clang rejects (e.g.
+# -Wtautological-type-limit-compare in json_utils.h) ships a red build that
+# nothing local could see.
+if qc_clang_divergence_deferred; then
+  section_time $SECTION_START
+  echo ""
+  echo "⏭️  clang divergence: deferred to the tree that owns the compile database"
+elif [ "$STAGED_ONLY" = false ]; then
+  if python3 scripts/check_clang_diagnostics.py >/tmp/clang_diag.out 2>&1; then
+    section_time $SECTION_START
+    echo ""
+    tail -1 /tmp/clang_diag.out
+  else
+    section_time $SECTION_START
+    echo ""
+    cat /tmp/clang_diag.out
+    echo "   These are errors on CI's Ubuntu job even though g++ accepts them."
+    EXIT_CODE=1
+  fi
+else
+  section_time $SECTION_START
+  echo ""
+  echo "⏭️  clang divergence: skipped in pre-commit (runs on push and in CI)"
+fi
+
+echo ""
+
+SECTION_START=$(date +%s)
+echo -n "🧭 Checking source rules (print-state casts and reads, JSON dumps, XML create-then-hide, NSS lookups, touch rotation, grid metrics)..."
+
+# Shapes the compiler accepts and no unit test reaches; each rule's reason,
+# scope and opt-out marker sit beside it in scripts/check_source_rules.py.
+# filament-ops-neutral is qc_filament_ops_neutral's; scripts/code_lint.sh and
+# qc_xml_create_registered.sh run the rest.
+if python3 scripts/check_source_rules.py --rule print-state-cast --rule json-dump-utf8 \
+    --rule raw-print-state --rule touch-rotation-source --rule grid-metrics-single-source \
+    --rule xml-create-then-hide --rule nss-lookup >/tmp/source_rules.out 2>&1; then
+  :
+else
+  EXIT_CODE=1
+fi
+section_time $SECTION_START
+echo ""
+cat /tmp/source_rules.out
+
+
+
+echo ""
+
+SECTION_START=$(date +%s)
+echo -n "🖥️  Checking large-file (64-bit off_t) sites..."
+
+# Each site's sizeof(off_t) assertion fires only on a 32-bit build, and
+# pi32/ad5m/cc1/k1 are in release.yml's matrix rather than build.yml's, so a
+# dropped fix stays green here. DRM: dumb-buffer mmap offsets start at 4 GiB, a
+# 32-bit off_t truncates them, and the KMS path falls back to fbdev silently.
+# gcode: a dropped mk/rules.mk override makes seeks past 2 GB land wrong.
+if python3 scripts/check_lfs_sites.py >/tmp/lfs_sites.out 2>&1; then
+  section_time $SECTION_START
+  echo ""
+  grep '^✓' /tmp/lfs_sites.out | sed 's/^✓/✅/'
+else
+  section_time $SECTION_START
+  echo ""
+  cat /tmp/lfs_sites.out
+  echo "   Run: python3 scripts/check_lfs_sites.py"
+  EXIT_CODE=1
+fi
+
+echo ""
+
+SECTION_START=$(date +%s)
+echo -n "🔧 Checking target-specific flag rules use override..."
+
+# test-asan/test-tsan re-invoke make with CXXFLAGS on the command line, and a
+# command-line variable discards makefile assignments to it unless they say
+# override. A rule missing the keyword builds its object without the flag, with
+# no diagnostic and with the rule still visibly present in the makefile.
+if python3 scripts/check_target_specific_override.py >/tmp/tgt_override.out 2>&1; then
+  section_time $SECTION_START
+  echo ""
+  echo "✅ every target-specific flag rule uses override"
+else
+  section_time $SECTION_START
+  echo ""
+  cat /tmp/tgt_override.out
+  echo "   Run: python3 scripts/check_target_specific_override.py"
+  EXIT_CODE=1
+fi
+
+echo ""
+
+
+echo ""
+
+SECTION_START=$(date +%s)
+echo -n "🗺️  Checking the platform manifest against its consumers..."
+
+# Advisory while the consumers are migrated onto assets/config/platforms.json.
+# It reports drift between the manifest and the build files, install-root lists
+# and renders that derive from it; --strict makes the same findings fail once
+# every consumer reads the manifest.
+# Without --strict it exits 0 on findings, so a non-zero exit is the script
+# itself failing to run.
+python3 scripts/check_platform_manifest.py --quiet >/tmp/platform_manifest.out 2>&1
+PLATFORM_MANIFEST_RC=$?
+if [ "$PLATFORM_MANIFEST_RC" -ne 0 ]; then
+  section_time $SECTION_START
+  echo ""
+  cat /tmp/platform_manifest.out
+  EXIT_CODE=1
+elif [ -s /tmp/platform_manifest.out ]; then
+  section_time $SECTION_START
+  echo ""
+  echo "ℹ️  platform manifest findings (advisory):"
+  cat /tmp/platform_manifest.out
+else
+  section_time $SECTION_START
+  echo ""
+  echo "✅ platform manifest agrees with its consumers"
+fi
+
+echo ""
+
+SECTION_START=$(date +%s)
+echo -n "🖼️  Checking guarded ThumbnailCache access..."
+
+# Hard gate, never a baseline: src/ has no legacy call sites left. The two
+# unguarded overloads — fetch(api, path, ...) and get_if_cached(path, mtime) —
+# stay public only because tests exercise them deliberately, so the compiler
+# cannot enforce this. They take no ThumbnailLoadContext, which is what lets
+# fetch() drop a superseded on_success; without it an in-flight download that
+# has already been outdated still lands and overwrites a NEWER thumbnail.
+# Build a ThumbnailRequest + ThumbnailLoadContext, or annotate a genuine
+# exception with // THUMB_LEGACY_OK: <reason>.
+#
+# Pre-commit: scan the staged blob for each changed source, not the dirty
+# working tree - a violation staged and then reverted on disk must still
+# fail. A hard gate stays sound under a partial (staged-file) scan: any hit
+# is real regardless of scope. CI and manual runs use the whole-working-tree
+# scan (no flag).
+if [ "$STAGED_ONLY" = true ]; then
+  THUMB_GUARD_ARGS="--staged-only"
+else
+  THUMB_GUARD_ARGS=""
+fi
+# shellcheck disable=SC2086
+if python3 scripts/check_thumbnail_cache_guard.py $THUMB_GUARD_ARGS >/tmp/thumb_guard.out 2>&1; then
+  section_time $SECTION_START
+  echo ""
+  echo "✅ ThumbnailCache: every src/ consumer passes a ThumbnailLoadContext"
+else
+  section_time $SECTION_START
+  echo ""
+  cat /tmp/thumb_guard.out
+  echo "   Run: python3 scripts/check_thumbnail_cache_guard.py"
+  echo "   Use fetch(req, ctx, ...) / get_if_cached(req); see include/thumbnail_cache.h."
+  EXIT_CODE=1
+fi
+
+echo ""
+
+
+
+echo ""
+
+  return $EXIT_CODE
+}
+
+QC_TRIGGER_qc_decl_ui="$QC_TRIGGER_NATIVE_SRC"

@@ -1,0 +1,20 @@
+<?xml version="1.0"?>
+<!-- Copyright (C) 2025-2026 356C LLC -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Bed Mesh Save Config Modal - Prompt to save config after delete/rename -->
+<!-- NOTE: Backdrop created programmatically by Modal system -->
+<component>
+  <!-- Dialog card (backdrop created programmatically) -->
+  <view name="bed_mesh_save_config_modal"
+        extends="dialog_frame" title="Save Printer Configuration" icon="info" icon_variant="success">
+    <!-- Message -->
+    <text_small width="100%" text="Save changes to persist them across restarts?" style_text_align="left"/>
+    <!-- Warning about restart -->
+    <text_small width="100%" text="This will restart Klipper." style_text_align="left" style_text_color="#warning"/>
+    <dialog_frame-footer>
+      <modal_button_row primary_text="Save"
+                        secondary_text="Don't Save" primary_callback="on_bed_mesh_save_config_yes"
+                        secondary_callback="on_bed_mesh_save_config_no"/>
+    </dialog_frame-footer>
+  </view>
+</component>

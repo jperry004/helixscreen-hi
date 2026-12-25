@@ -1,0 +1,203 @@
+#!/usr/bin/env bats
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# scripts/helix-udhcpc.sh, the DHCP event script for a Wi-Fi join, with fake
+# ifconfig and route (a default-route table in a file) on PATH and temp files
+# for resolv.conf and sysfs.
+
+setup() {
+    load helpers
+    SCRIPT="$BATS_TEST_DIRNAME/../../scripts/helix-udhcpc.sh"
+
+    ROUTES="$BATS_TEST_TMPDIR/routes"
+    IFCONFIG_LOG="$BATS_TEST_TMPDIR/ifconfig.log"
+    : > "$ROUTES"
+    : > "$IFCONFIG_LOG"
+    export ROUTES IFCONFIG_LOG
+
+    export HELIX_RESOLV_CONF="$BATS_TEST_TMPDIR/resolv.conf"
+    export HELIX_SYS_NET="$BATS_TEST_TMPDIR/sys-net"
+    export HELIX_IPV4_CONF="$BATS_TEST_TMPDIR/ipv4-conf"
+    export HELIX_UDHCPC_STATE_DIR="$BATS_TEST_TMPDIR/state"
+    mkdir -p "$HELIX_UDHCPC_STATE_DIR"
+    ROUTE_LOG="$BATS_TEST_TMPDIR/route.log"
+    : > "$ROUTE_LOG"
+    export ROUTE_LOG
+
+    mock_command_script "ifconfig" 'echo "$*" >> "$IFCONFIG_LOG"'
+    # route add default gw G dev I metric M | route del default gw 0.0.0.0 dev I | route -n
+    mock_command_script "route" '
+case "$1" in
+    -n)
+        echo "Kernel IP routing table"
+        echo "Destination Gateway Genmask Flags Metric Ref Use Iface"
+        while read -r gw ifc metric; do
+            echo "0.0.0.0 $gw 0.0.0.0 UG $metric 0 0 $ifc"
+        done < "$ROUTES"
+        ;;
+    add)
+        echo "add $4 $6 $8" >> "$ROUTE_LOG"
+        [ "$4" = "${UNREACHABLE_GW:-}" ] && exit 1
+        echo "$4 $6 $8" >> "$ROUTES"
+        ;;
+    del)
+        echo "del $4 $6 $8" >> "$ROUTE_LOG"
+        line=$(grep -n -F -x "$4 $6 $8" "$ROUTES" | head -n 1 | cut -d: -f1)
+        [ -n "$line" ] || exit 1
+        sed -i "${line}d" "$ROUTES"
+        ;;
+esac'
+}
+
+carrier() { # carrier <interface> <0|1>
+    mkdir -p "$HELIX_SYS_NET/$1"
+    echo "$2" > "$HELIX_SYS_NET/$1/carrier"
+}
+
+linkdown_knob() { # the interface's ignore_routes_with_linkdown file
+    echo "$HELIX_IPV4_CONF/$1/ignore_routes_with_linkdown"
+}
+
+set_linkdown() { # set_linkdown <interface> <value>
+    mkdir -p "$HELIX_IPV4_CONF/$1"
+    echo "$2" > "$(linkdown_knob "$1")"
+}
+
+bound() {
+    interface=wlan0 ip=192.168.50.20 subnet=255.255.255.0 router=192.168.50.1 \
+        dns="192.168.50.1 1.1.1.1" domain=wifi.lan sh "$SCRIPT" bound
+}
+
+# An untagged resolver file is another interface's: its lines stay first and no
+# search line is added.
+@test "with no other default route, Wi-Fi takes metric 0 and writes the resolver" {
+    local before head
+    for before in "" "nameserver 10.0.0.1"; do
+        : > "$ROUTES"
+        rm -f "$HELIX_RESOLV_CONF"
+        [ -z "$before" ] || echo "$before" > "$HELIX_RESOLV_CONF"
+        head="${before:-search wifi.lan # wlan0}"
+        run bound
+        [ "$status" -eq 0 ]
+        grep -q "wlan0 192.168.50.20 netmask 255.255.255.0" "$IFCONFIG_LOG"
+        [ "$(cat "$ROUTES")" = "192.168.50.1 wlan0 0" ] || fail "'$before': $(cat "$ROUTES")"
+        [ "$(cat "$HELIX_RESOLV_CONF")" = "$head
+nameserver 192.168.50.1 # wlan0
+nameserver 1.1.1.1 # wlan0" ] || fail "'$before': $(cat "$HELIX_RESOLV_CONF")"
+    done
+}
+
+@test "with Ethernet's default route present, Wi-Fi's goes behind it and adds no search line" {
+    echo "10.0.0.1 eth0 0" > "$ROUTES"
+    carrier eth0 1
+    printf 'search office.lan # eth0\nnameserver 10.0.0.1 # eth0\n' > "$HELIX_RESOLV_CONF"
+
+    run bound
+    [ "$status" -eq 0 ]
+
+    [ "$(cat "$ROUTES")" = "10.0.0.1 eth0 0
+192.168.50.1 wlan0 600" ]
+    [ "$(cat "$HELIX_RESOLV_CONF")" = "search office.lan # eth0
+nameserver 10.0.0.1 # eth0
+nameserver 192.168.50.1 # wlan0
+nameserver 1.1.1.1 # wlan0" ]
+}
+
+@test "deconfig removes exactly what bound added" {
+    echo "10.0.0.1 eth0 0" > "$ROUTES"
+    carrier eth0 1
+    printf 'search office.lan # eth0\nnameserver 10.0.0.1 # eth0\n' > "$HELIX_RESOLV_CONF"
+    cp "$HELIX_RESOLV_CONF" "$BATS_TEST_TMPDIR/before"
+    bound
+    # A renew replaces its own lines and route rather than adding more.
+    interface=wlan0 ip=192.168.50.20 subnet=255.255.255.0 router=192.168.50.1 \
+        dns="192.168.50.1" sh "$SCRIPT" renew
+    [ "$(cat "$ROUTES")" = "10.0.0.1 eth0 0
+192.168.50.1 wlan0 600" ]
+    [ "$(grep -c '# wlan0' "$HELIX_RESOLV_CONF")" -eq 1 ]
+
+    interface=wlan0 run sh "$SCRIPT" deconfig
+    [ "$status" -eq 0 ]
+    [ "$(cat "$ROUTES")" = "10.0.0.1 eth0 0" ]
+    cmp "$HELIX_RESOLV_CONF" "$BATS_TEST_TMPDIR/before"
+    grep -q "wlan0 0.0.0.0" "$IFCONFIG_LOG"
+    [ -z "$(ls -A "$HELIX_UDHCPC_STATE_DIR")" ] # no lock or state file left
+}
+
+@test "the resolver file is replaced by a rename beside a symlink's target" {
+    mkdir -p "$BATS_TEST_TMPDIR/target-dir"
+    target="$BATS_TEST_TMPDIR/target-dir/resolv.conf"
+    echo "nameserver 10.0.0.1 # eth0" > "$target"
+    ln -s "$target" "$HELIX_RESOLV_CONF"
+    inode_before=$(stat -c %i "$target")
+
+    bound
+    [ -L "$HELIX_RESOLV_CONF" ]
+    grep -q "nameserver 1.1.1.1 # wlan0" "$target"
+    # A rename leaves a new inode; a rewrite in place keeps the old one and
+    # shows readers an empty file while it runs.
+    [ "$(stat -c %i "$target")" != "$inode_before" ]
+    [ "$(stat -c %a "$target")" = 644 ]
+    [ -z "$(ls -A "$BATS_TEST_TMPDIR/target-dir" | grep -v '^resolv.conf$')" ]
+}
+
+@test "a cable with no carrier does not rank Wi-Fi back, at bound or at a renew" {
+    echo "10.0.0.1 eth0 0" > "$ROUTES"
+    carrier eth0 0
+    run bound
+    [ "$status" -eq 0 ]
+    [ "$(cat "$ROUTES")" = "10.0.0.1 eth0 0
+192.168.50.1 wlan0 0" ]
+
+    # Each renew adds the new route before deleting the old one.
+    local link metric old
+    while read -r link metric old; do
+        carrier eth0 "$link"
+        : > "$ROUTE_LOG"
+        interface=wlan0 ip=192.168.50.20 subnet=255.255.255.0 router=192.168.50.1 \
+            dns="192.168.50.1" sh "$SCRIPT" renew
+        [ "$(grep wlan0 "$ROUTES")" = "192.168.50.1 wlan0 $metric" ] &&
+            [ "$(cat "$ROUTE_LOG")" = "add 192.168.50.1 wlan0 $metric
+del 192.168.50.1 wlan0 $old" ] || fail "carrier $link: $(cat "$ROUTE_LOG")"
+    done <<'EOF'
+1 600 0
+0 0 600
+EOF
+}
+
+@test "a route that cannot be added leaves the old one in place" {
+    echo "10.0.0.1 eth0 0" > "$ROUTES"
+    carrier eth0 1
+    bound
+    carrier eth0 0
+    UNREACHABLE_GW=192.168.50.1 interface=wlan0 ip=192.168.50.20 subnet=255.255.255.0 \
+        router=192.168.50.1 dns="" sh "$SCRIPT" renew
+    [ "$(grep wlan0 "$ROUTES")" = "192.168.50.1 wlan0 600" ]
+}
+
+@test "a dead cable's default route is ignored by the kernel until deconfig" {
+    echo "10.0.0.1 eth0 0" > "$ROUTES"
+    carrier eth0 0
+    set_linkdown eth0 0
+    bound
+    [ "$(cat "$(linkdown_knob eth0)")" = 1 ]
+    # Kept, not deleted: it is the firmware's route.
+    grep -q -F -x "10.0.0.1 eth0 0" "$ROUTES"
+
+    # A renew keeps the value from before the first change.
+    interface=wlan0 ip=192.168.50.20 subnet=255.255.255.0 router=192.168.50.1 \
+        dns="" sh "$SCRIPT" renew
+    interface=wlan0 sh "$SCRIPT" deconfig
+    [ "$(cat "$(linkdown_knob eth0)")" = 0 ]
+}
+
+@test "a renew keeps the value from before the first change for deconfig" {
+    echo "10.0.0.1 eth0 0" > "$ROUTES"
+    carrier eth0 0
+    set_linkdown eth0 0
+    bound
+    interface=wlan0 ip=192.168.50.20 subnet=255.255.255.0 router=192.168.50.1 \
+        dns="" sh "$SCRIPT" renew
+    interface=wlan0 sh "$SCRIPT" deconfig
+    [ "$(cat "$(linkdown_knob eth0)")" = 0 ]
+}

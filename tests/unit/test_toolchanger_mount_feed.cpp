@@ -1,0 +1,758 @@
+// Copyright (C) 2025-2026 356C LLC
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Filament runs on a changer that loads by mounting a head: the plan, the run and the backend.
+
+#include "ui_ams_device_operations_overlay.h"
+#include "ui_batch_filament_modal.h"
+
+#include "../busy_guard_fixture.h"
+#include "../lvgl_test_fixture.h"
+#include "../test_helpers/step_operation_helpers.h"
+#include "../test_helpers/toolchanger_mount_feed_fixtures.h"
+#include "../test_helpers/toolchanger_test_access.h"
+#include "../test_helpers/toolchanger_test_helper.h"
+#include "../test_helpers/zero_lane_numbering.h"
+#include "../ui_test_utils.h"
+#include "ams_backend_mock.h"
+#include "ams_backend_toolchanger.h"
+#include "ams_state.h"
+#include "app_globals.h"
+#include "cleanup_hold.h"
+#include "config.h"
+#include "core/update_queue.h"
+#include "macro_param_cache.h"
+#include "mount_feed_sequence.h"
+#include "printer_discovery.h"
+#include "settings_manager.h"
+#include "toolchanger_addon.h"
+#include "wizard_config_paths.h"
+
+#include <algorithm>
+#include <chrono>
+#include <future>
+#include <memory>
+#include <string>
+#include <thread>
+#include <unordered_set>
+#include <vector>
+
+#include "../catch_amalgamated.hpp"
+
+using namespace helix;
+namespace mf = helix::mount_feed;
+using helix::test::ToolChangerHelper;
+using json = nlohmann::json;
+
+using helix::test::AckingChanger;
+using helix::test::irbis_medusahc_discovery;
+
+using helix::test::load_request;
+using helix::test::multi_load_request;
+using helix::test::pin_watch_frame;
+using helix::test::pin_watch_medusahc_discovery;
+using helix::test::RestorePurgeSetting;
+using helix::test::start_load_to_mount;
+
+// The plan
+
+TEST_CASE("mount-to-feed: prompt text cannot break out of its RESPOND line",
+          "[toolchanger][mount_feed]") {
+    mf::Request r = load_request();
+    r.prompt_text = "a \"quoted\" ; comment | pipe";
+    const std::string g = mf::prompt_gcode(r);
+    CHECK(g.find("a 'quoted' , comment / pipe") != std::string::npos);
+}
+
+TEST_CASE("mount-to-feed: what each console line says about the prompt",
+          "[toolchanger][mount_feed]") {
+    CHECK(mf::parse_reply("// HELIX_MOUNT_FEED_CONTINUE") == mf::Reply::Continue);
+    CHECK(mf::parse_reply("// HELIX_MOUNT_FEED_CANCEL ") == mf::Reply::Cancel);
+    // The prompt's own button lines carry the marker text too.
+    CHECK(mf::parse_reply("// action:prompt_footer_button Continue|RESPOND TYPE=command "
+                          "MSG=HELIX_MOUNT_FEED_CONTINUE|primary") == mf::Reply::None);
+    CHECK(mf::parse_reply("echo: something") == mf::Reply::None);
+
+    // A prompt closed by the screen or another client: the echo of prompt_end is
+    // the only trace, and nothing is left to answer.
+    CHECK(mf::parse_console("// action:prompt_end") == mf::ConsoleSignal::Dismissed);
+    CHECK(mf::parse_console("action:prompt_end") == mf::ConsoleSignal::Dismissed);
+    CHECK(mf::may_be_prompt_signal("// action:prompt_end"));
+    CHECK(mf::parse_console("// HELIX_MOUNT_FEED_CONTINUE") == mf::ConsoleSignal::Continue);
+    CHECK(mf::parse_console("// HELIX_MOUNT_FEED_CANCEL") == mf::ConsoleSignal::Cancel);
+    CHECK(mf::parse_console("echo: unrelated") == mf::ConsoleSignal::None);
+    CHECK_FALSE(mf::may_be_prompt_signal("echo: unrelated"));
+}
+
+// The backend
+
+TEST_CASE("MedusaHC loads through the carriage and puts the old tool back",
+          "[toolchanger][mount_feed][medusahc]") {
+    AckingChanger tc(4);
+    tc.feed_status("ready", 0);
+    REQUIRE(tc.get_current_slot() == 0);
+    CHECK(tc.head_filament_ops(2).load == FilamentOpSupport::Automatic);
+    CHECK(tc.head_filament_ops(2).unload == FilamentOpSupport::Automatic);
+
+    REQUIRE(tc.load_filament(2).success());
+    REQUIRE(tc.sent_.size() == 1);
+    CHECK(tc.sent_.back().find("action:prompt_show") != std::string::npos);
+    CHECK(tc.get_current_action() == AmsAction::LOADING); // the Insert step
+    CHECK(tc.get_system_info().operation_phase == 0);
+    tc.ack();
+    const size_t before_reply = tc.sent_.size();
+    CHECK(tc.get_system_info().is_busy()); // waiting on the operator
+    CHECK(tc.can_cancel_operation());
+
+    ToolChangerTestAccess::feed_operator_reply(tc, mf::Reply::Continue);
+    REQUIRE(tc.sent_.size() == before_reply + 1);
+    CHECK(tc.sent_.back() == mf::prompt_end_gcode() + "\nSELECT_TOOL TOOL=\"tool T2\"");
+    CHECK(tc.get_current_action() == AmsAction::SELECTING); // the Mount step
+    CHECK(tc.get_system_info().operation_phase == 1);
+
+    // A swap's own frames must not end the load or move its step.
+    tc.feed_status("ready", 2);
+    CHECK(tc.get_system_info().is_busy());
+    CHECK(tc.get_system_info().operation_phase == 1);
+
+    tc.ack();
+    CHECK(tc.sent_.back() == "SET_HEATER_TEMPERATURE HEATER=extruder2 TARGET=220\nTEMPERATURE_WAIT "
+                             "SENSOR=extruder2 MINIMUM=218"); // no material named: the default
+    CHECK(tc.get_current_action() == AmsAction::HEATING);
+    tc.ack();
+    CHECK(tc.sent_.back().find("G1 E50 F300") != std::string::npos);
+    CHECK(tc.get_current_action() == AmsAction::PURGING);
+    tc.ack();
+    CHECK(tc.sent_.back() == "SELECT_TOOL TOOL=\"tool T0\"");
+    tc.ack();
+    CHECK(tc.get_current_action() == AmsAction::IDLE);
+    CHECK_FALSE(tc.can_cancel_operation());
+    // A finished load needs nothing more from the operator.
+    CHECK(ToolChangerTestAccess::feed_last_toast(tc).empty());
+}
+
+TEST_CASE("MedusaHC unloads by retracting fully, sends no OPEN, and parks when nothing was "
+          "mounted",
+          "[toolchanger][mount_feed][medusahc]") {
+    AckingChanger tc(4);
+    tc.set_feeder(toolchanger_addon::Feeder{true, "MedusaHC", "OPEN", "CLOSE"});
+    tc.feed_status("ready", -1);
+
+    REQUIRE(tc.unload_filament(1).success());
+    CHECK(tc.sent_.back() == "SELECT_TOOL TOOL=\"tool T1\"");
+    tc.ack();
+    tc.ack();
+    CHECK(tc.sent_.back() ==
+          "M83\nG1 E-25 F1800\nG1 E-150 F1200\nSET_HEATER_TEMPERATURE HEATER=extruder1 TARGET=0");
+    tc.ack();
+    CHECK(tc.sent_.back() == "UNSELECT_TOOL");
+    CHECK(std::find(tc.sent_.begin(), tc.sent_.end(), "OPEN") == tc.sent_.end());
+    tc.ack();
+    CHECK(tc.get_current_action() == AmsAction::IDLE);
+}
+
+TEST_CASE("MedusaHC beside klipper-toolchanger mounts and parks with its own commands",
+          "[toolchanger][mount_feed][medusahc][commands]") {
+    // The Mount and Restore stages are the same swap the Tool buttons send.
+    PrinterDiscovery hw;
+    hw.parse_objects(
+        json::array({"toolchanger", "tool T0", "tool T1", "tool T2", "tool T3", "pin_watch io",
+                     "medusahc", "gcode_macro DROP_TOOL", "extruder"}));
+    AckingChanger tc(4);
+    tc.set_tool_commands(toolchanger_addon::resolve_tool_commands(hw));
+    tc.feed_status("ready", -1);
+
+    REQUIRE(tc.unload_filament(1).success());
+    CHECK(tc.sent_.back() == "T1");
+    tc.ack();
+    tc.ack();
+    tc.ack();
+    CHECK(tc.sent_.back() == "DROP_TOOL");
+    for (const auto& g : tc.sent_) {
+        CHECK(g.find("SELECT_TOOL") == std::string::npos);
+    }
+}
+
+TEST_CASE("MedusaHC never runs the printer's own load or unload macros",
+          "[toolchanger][mount_feed][medusahc][batch][macro]") {
+    // Shaped like a real printer's custom macros: taking T= is no contract to call into.
+    auto& cache = MacroParamCache::instance();
+    cache.populate_from_configfile(
+        json{{"gcode_macro load_filament",
+              {{"gcode", "{% set t = params.T|int %}{% set temp = params.TEMP|int %}M109"}}},
+             {"gcode_macro unload_filament", {{"gcode", "{% set t = params.T|int %}M104 S0"}}},
+             {"gcode_macro load_all_filament", {{"gcode", "{% if params.TEMP %}M109{% endif %}"}}},
+             {"gcode_macro unload_all_filament", {{"gcode", "M104 S0"}}}},
+        std::unordered_set<std::string>{"LOAD_FILAMENT", "UNLOAD_FILAMENT", "LOAD_ALL_FILAMENT",
+                                        "UNLOAD_ALL_FILAMENT"});
+    struct ClearCache {
+        ~ClearCache() {
+            MacroParamCache::instance().clear();
+        }
+    } clear_cache;
+    const auto never_named = [](const std::vector<std::string>& sent) {
+        return std::none_of(sent.begin(), sent.end(), [](const std::string& g) {
+            return g.find("LOAD_FILAMENT") != std::string::npos ||
+                   g.find("_ALL_FILAMENT") != std::string::npos;
+        });
+    };
+
+    AckingChanger tc(4);
+    tc.feed_status("ready", 2);
+    REQUIRE(tc.load_filament(2).success());
+    tc.ack();
+    ToolChangerTestAccess::feed_operator_reply(tc, mf::Reply::Continue);
+    tc.ack(); // the heat
+    CHECK(tc.sent_.back().find("G1 E50 F300") != std::string::npos);
+    CHECK(never_named(tc.sent_));
+
+    AckingChanger un(4);
+    un.feed_status("ready", 2);
+    REQUIRE(un.unload_filament(2).success());
+    un.ack(); // the heat
+    CHECK(un.sent_.back().find("G1 E-150 F1200") != std::string::npos);
+    CHECK(never_named(un.sent_));
+
+    AckingChanger all(4);
+    all.feed_status("ready", 0);
+    REQUIRE(all.load_filament_batch({0, 1, 2, 3}).success());
+    CHECK(all.sent_.back().find("action:prompt_begin") != std::string::npos);
+    CHECK(all.sent_.back().find("Tools 2, 3, 4") != std::string::npos);
+    CHECK(never_named(all.sent_));
+    AckingChanger un_all(4);
+    un_all.feed_status("ready", -1);
+    REQUIRE(un_all.unload_filament_batch({0, 1, 2, 3}).success());
+    CHECK(un_all.sent_.back().rfind("SELECT_TOOL TOOL=\"tool T0\"", 0) == 0);
+    CHECK(never_named(un_all.sent_));
+}
+
+TEST_CASE("MedusaHC: a load nobody completes closes its prompt and ends idle",
+          "[toolchanger][mount_feed][medusahc]") {
+    enum class End { CANCEL, DISMISSED, TIMED_OUT };
+    struct Row {
+        const char* name;
+        End end;
+    };
+    const Row rows[] = {{"cancel", End::CANCEL},
+                        {"prompt dismissed", End::DISMISSED},
+                        {"nobody inserts", End::TIMED_OUT}};
+    for (const Row& row : rows) {
+        INFO(row.name);
+        AckingChanger tc(4);
+        tc.feed_status("ready", 0);
+        REQUIRE(tc.load_filament(3).success());
+        tc.ack(); // the prompt is up
+        if (row.end == End::CANCEL) {
+            REQUIRE(tc.cancel().success());
+        } else if (row.end == End::DISMISSED) {
+            ToolChangerTestAccess::feed_console_signal(tc, mf::ConsoleSignal::Dismissed);
+        } else {
+            ToolChangerTestAccess::feed_wait_elapsed(tc, mf::kPromptTimeoutMs - 1000);
+            CHECK(tc.get_system_info().is_busy());
+            CHECK(tc.sent_.size() == 1);
+            ToolChangerTestAccess::feed_wait_elapsed(tc, 1000);
+            // Nothing heated or moved, so the toast claims nothing about heaters.
+            CHECK_FALSE(ToolChangerTestAccess::feed_last_toast(tc).empty());
+            CHECK(ToolChangerTestAccess::feed_last_toast(tc).find("eater") == std::string::npos);
+        }
+        CHECK(tc.sent_.back() == mf::prompt_end_gcode());
+        tc.ack();
+        CHECK(tc.get_current_action() == AmsAction::IDLE);
+    }
+}
+
+TEST_CASE("MedusaHC refuses a second op while one runs, and cleans up a failed stage",
+          "[toolchanger][mount_feed][medusahc]") {
+    AckingChanger tc(4);
+    tc.feed_status("ready", 0);
+    REQUIRE(tc.load_filament(1).success());
+    CHECK_FALSE(tc.load_filament(2).success());
+    CHECK_FALSE(tc.unload_filament(1).success());
+
+    tc.ack(); // the prompt is up
+    ToolChangerTestAccess::feed_operator_reply(tc, mf::Reply::Continue);
+    tc.ack();  // mounted
+    tc.fail(); // the heat failed
+    CHECK(tc.sent_.back() == "SET_HEATER_TEMPERATURE HEATER=extruder1 TARGET=0\n"
+                             "SELECT_TOOL TOOL=\"tool T0\"");
+    // One tool: the failure toast is about the load, not a batch.
+    CHECK_FALSE(ToolChangerTestAccess::feed_last_toast(tc).empty());
+    tc.ack();
+    CHECK(tc.get_current_action() == AmsAction::IDLE);
+}
+
+// Several tools in one run
+
+TEST_CASE("mount-to-feed: an unload of several tools preheats the next and restores at the end",
+          "[toolchanger][mount_feed][batch]") {
+    mf::Request r = multi_load_request();
+    r.load = false;
+    const auto stages = mf::plan(r);
+    REQUIRE(stages.size() == 7);
+    // No prompt in the unload direction.
+    CHECK(stages[0].step == mf::Step::Mount);
+    CHECK(stages[0].gcode ==
+          "SELECT_TOOL TOOL=\"tool T1\"\nSET_HEATER_TEMPERATURE HEATER=extruder3 TARGET=220");
+    CHECK(stages[1].gcode == "SET_HEATER_TEMPERATURE HEATER=extruder1 TARGET=210\nTEMPERATURE_WAIT "
+                             "SENSOR=extruder1 MINIMUM=208");
+    CHECK(stages[2].gcode ==
+          "M83\nG1 E-25 F1800\nG1 E-150 F1200\nSET_HEATER_TEMPERATURE HEATER=extruder1 TARGET=0");
+    CHECK(stages[3].gcode == "SELECT_TOOL TOOL=\"tool T3\"");
+    CHECK(stages[4].gcode == "SET_HEATER_TEMPERATURE HEATER=extruder3 TARGET=220\nTEMPERATURE_WAIT "
+                             "SENSOR=extruder3 MINIMUM=218");
+    CHECK(stages[5].gcode ==
+          "M83\nG1 E-25 F1800\nG1 E-150 F1200\nSET_HEATER_TEMPERATURE HEATER=extruder3 TARGET=0");
+    CHECK(stages[6].gcode == "SELECT_TOOL TOOL=\"tool T0\"");
+}
+
+// Load all / Unload all on the backend
+
+TEST_CASE("MedusaHC loads several tools in one sequenced run, preheating the next",
+          "[toolchanger][mount_feed][medusahc][batch]") {
+    AckingChanger tc(4);
+    tc.feed_status("ready", 0);
+    CHECK(tc.max_heads_per_filament_op() == 4);
+
+    REQUIRE(tc.load_filament_batch({1, 3}).success());
+    REQUIRE(tc.sent_.size() == 1);
+    // One prompt naming both tools, before anything mounts.
+    CHECK(tc.sent_.back().find("Insert filament into the hot ends of Tools 2, 4 while they are "
+                               "docked, as far as it goes, then tap Continue") !=
+          std::string::npos);
+    CHECK(tc.get_system_info().operation_phase == 0); // the prompt reads as tool 2's insert
+    tc.ack();                                         // the prompt is up
+    ToolChangerTestAccess::feed_operator_reply(tc, mf::Reply::Continue);
+    CHECK(tc.get_system_info().operation_phase == 1);
+    // The prompt closes on the first mount, which also preheats tool 3 (0-based
+    // head 3, at its 220C default material temperature).
+    CHECK(tc.sent_.back() == mf::prompt_end_gcode() +
+                                 "\nSELECT_TOOL TOOL=\"tool T1\"\n"
+                                 "SET_HEATER_TEMPERATURE HEATER=extruder3 TARGET=220");
+    tc.ack();
+    CHECK(tc.get_system_info().operation_phase == 2);
+    CHECK(tc.sent_.back() == "SET_HEATER_TEMPERATURE HEATER=extruder1 TARGET=220\nTEMPERATURE_WAIT "
+                             "SENSOR=extruder1 MINIMUM=218");
+    tc.ack();
+    CHECK(tc.get_system_info().operation_phase == 3);
+    CHECK(tc.sent_.back().find("G1 E50 F300") != std::string::npos);
+    tc.ack();
+    CHECK(tc.get_system_info().operation_phase == 4);
+    CHECK(tc.sent_.back() == "SELECT_TOOL TOOL=\"tool T3\"");
+    tc.ack();
+    CHECK(tc.get_system_info().operation_phase == 5);
+    CHECK(tc.sent_.back() == "SET_HEATER_TEMPERATURE HEATER=extruder3 TARGET=220\nTEMPERATURE_WAIT "
+                             "SENSOR=extruder3 MINIMUM=218");
+    tc.ack();
+    CHECK(tc.get_system_info().operation_phase == 6);
+    CHECK(tc.sent_.back().find("G1 E50 F300") != std::string::npos);
+    tc.ack();
+    CHECK(tc.get_system_info().operation_phase == 7);
+    CHECK(tc.sent_.back() == "SELECT_TOOL TOOL=\"tool T0\"");
+    tc.ack();
+    CHECK(tc.get_current_action() == AmsAction::IDLE);
+}
+
+TEST_CASE("MedusaHC cancels a multi-tool load mid-sequence and unwinds every heater",
+          "[toolchanger][mount_feed][medusahc][batch]") {
+    AckingChanger tc(4);
+    tc.feed_status("ready", 0);
+    REQUIRE(tc.load_filament_batch({1, 3}).success());
+    tc.ack();
+    ToolChangerTestAccess::feed_operator_reply(tc, mf::Reply::Continue);
+    tc.ack(); // mounted tool 1 (with tool 3 preheating)
+    tc.ack(); // heated
+    tc.ack(); // purged
+    REQUIRE(tc.sent_.back() == "SELECT_TOOL TOOL=\"tool T3\"");
+    REQUIRE(tc.cancel().success());
+    CHECK(tc.sent_.back() == "SET_HEATER_TEMPERATURE HEATER=extruder1 TARGET=0\n"
+                             "SET_HEATER_TEMPERATURE HEATER=extruder3 TARGET=0\n"
+                             "SELECT_TOOL TOOL=\"tool T0\"");
+    CHECK(ToolChangerTestAccess::feed_last_toast(tc).find("2") != std::string::npos);
+    tc.ack();
+    CHECK(tc.get_current_action() == AmsAction::IDLE);
+}
+
+// Review fixes
+
+TEST_CASE("mount-to-feed: a load purges the requested length past the nozzle",
+          "[toolchanger][mount_feed][purge]") {
+    mf::Request r = load_request();
+    // The default purge: 5mm into the gears, 50mm to the nozzle, 50mm through it.
+    CHECK(mf::plan(r)[3].gcode == "M83\nG1 E5 F60\nG1 E50 F300\nG1 E50 F300\nG1 E-10 "
+                                  "F1800\nSET_HEATER_TEMPERATURE HEATER=extruder2 TARGET=0");
+    r.purge_mm = 80;
+    CHECK(mf::plan(r)[3].gcode.find("G1 E50 F300\nG1 E80 F300\nG1 E-10 F1800") !=
+          std::string::npos);
+    // None: the strand stops at the nozzle.
+    const std::string no_purge = "M83\nG1 E5 F60\nG1 E50 F300\nG1 E-10 "
+                                 "F1800\nSET_HEATER_TEMPERATURE HEATER=extruder2 TARGET=0";
+    r.purge_mm = 0;
+    CHECK(mf::plan(r)[3].gcode == no_purge);
+    // Out of range is clamped, never extruded as asked.
+    r.purge_mm = 5000;
+    CHECK(mf::plan(r)[3].gcode.find("G1 E200 F300") != std::string::npos);
+    r.purge_mm = -20;
+    CHECK(mf::plan(r)[3].gcode == no_purge);
+
+    // An unload never purges.
+    r.load = false;
+    r.purge_mm = 80;
+    CHECK(mf::plan(r)[2].gcode.find("E80") == std::string::npos);
+}
+
+TEST_CASE("MedusaHC's purge length setting is saved, clamped and used by the next load",
+          "[toolchanger][mount_feed][medusahc][purge]") {
+    RestorePurgeSetting restore;
+    AckingChanger tc(4);
+    tc.feed_status("ready", 2);
+    REQUIRE(tc.execute_device_action("purge_length", std::any(75.0f)).success());
+    CHECK(helix::SettingsManager::instance().get_mount_feed_purge_mm() == 75);
+    REQUIRE(tc.load_filament(2).success());
+    tc.ack();
+    ToolChangerTestAccess::feed_operator_reply(tc, mf::Reply::Continue);
+    tc.ack(); // the heat
+    CHECK(tc.sent_.back().find("G1 E50 F300\nG1 E75 F300") != std::string::npos);
+
+    // What a restart does: SettingsManager rebuilt from the saved config.
+    Config* config = Config::get_instance();
+    const std::string key = config->df() + helix::wizard::kMountFeedPurgeMm;
+    const auto reload = [&](int stored) {
+        config->set<int>(key, stored);
+        helix::SettingsManager::instance().deinit_subjects();
+        helix::SettingsManager::instance().init_subjects();
+        return helix::SettingsManager::instance().get_mount_feed_purge_mm();
+    };
+    CHECK(reload(500) == mf::kMaxPurgeMm);
+    CHECK(reload(-5) == 0);
+    REQUIRE(reload(120) == 120);
+
+    AckingChanger found(4);
+    found.set_discovery(irbis_medusahc_discovery());
+    REQUIRE(found.max_heads_per_filament_op() == 4); // set_discovery kept mount-to-feed
+    const auto actions = found.get_device_actions();
+    const auto slider = std::find_if(actions.begin(), actions.end(),
+                                     [](const auto& x) { return x.id == "purge_length"; });
+    REQUIRE(slider != actions.end());
+    CHECK(slider->max_value == static_cast<float>(mf::kMaxPurgeMm));
+    const auto* value = std::any_cast<float>(&slider->current_value);
+    REQUIRE(value != nullptr);
+    CHECK(*value == 120.0f);
+
+    ToolChangerHelper plain(4);
+    CHECK_FALSE(plain.execute_device_action("purge_length", std::any(75.0f)).success());
+}
+
+TEST_CASE("MedusaHC unwinds a live run stopped by a disconnect mid-stage",
+          "[toolchanger][mount_feed][medusahc]") {
+    AckingChanger tc(4);
+    tc.feed_status("ready", 0);
+    REQUIRE(tc.load_filament(3).success());
+    tc.ack(); // the prompt is up
+    ToolChangerTestAccess::feed_operator_reply(tc, mf::Reply::Continue);
+    tc.ack(); // mounted
+    ToolChangerTestAccess::feed_disconnect_stopping(tc);
+    // No prompt_end: every heater in the plan off, carriage back.
+    CHECK(tc.sent_.back() == "SET_HEATER_TEMPERATURE HEATER=extruder3 TARGET=0\n"
+                             "SELECT_TOOL TOOL=\"tool T0\"");
+    CHECK(tc.get_current_action() == AmsAction::IDLE);
+    CHECK_FALSE(tc.can_cancel_operation());
+}
+
+TEST_CASE("MedusaHC ends the run and says so when the cleanup itself cannot be sent",
+          "[toolchanger][mount_feed][medusahc]") {
+    // A feed stage's send fails synchronously only when the connection cannot
+    // carry it; the stock helper's 4-arg override always succeeds, so the
+    // cleanup's dispatch fails through a local flag.
+    struct FailingCleanupChanger : AckingChanger {
+        bool fail_sends = false;
+        explicit FailingCleanupChanger(int tools) : AckingChanger(tools) {}
+        AmsError execute_gcode(const std::string& gcode, helix::SharedCallback<void()> on_complete,
+                               helix::SharedCallback<void(const MoonrakerError&)> on_error,
+                               bool silent) override {
+            if (fail_sends) {
+                sent_.push_back(gcode);
+                return AmsErrorHelper::command_failed(gcode, "simulated send failure");
+            }
+            return AckingChanger::execute_gcode(gcode, std::move(on_complete), std::move(on_error),
+                                                silent);
+        }
+    };
+    FailingCleanupChanger tc(4);
+    tc.feed_status("ready", 0);
+    REQUIRE(tc.load_filament(3).success());
+    tc.ack(); // the prompt is up
+    ToolChangerTestAccess::feed_operator_reply(tc, mf::Reply::Continue);
+    tc.ack(); // mounted; the heat stage is in flight
+    tc.fail_sends = true;
+    tc.fail(); // the heat failed, and the cleanup cannot leave either
+
+    // The cleanup was attempted, once - and the run is over, not stuck busy
+    // waiting for an ack that cannot arrive.
+    const std::string cleanup = "SET_HEATER_TEMPERATURE HEATER=extruder3 TARGET=0\n"
+                                "SELECT_TOOL TOOL=\"tool T0\"";
+    REQUIRE(tc.sent_.back() == cleanup);
+    CHECK_FALSE(ToolChangerTestAccess::feed_last_toast(tc).empty());
+    CHECK(tc.get_current_action() == AmsAction::IDLE);
+    CHECK_FALSE(tc.can_cancel_operation());
+    CHECK(std::count(tc.sent_.begin(), tc.sent_.end(), cleanup) == 1);
+}
+
+TEST_CASE("a mount-to-feed run holds its heaters once it has started",
+          "[toolchanger][mount_feed][sigterm]") {
+    using helix::CleanupHold;
+    auto tc = std::make_unique<AckingChanger>(4);
+    tc->feed_status("ready", 0);
+    REQUIRE_FALSE(CleanupHold::any_held_signal_safe());
+    REQUIRE(tc->load_filament(3).success());
+    tc->ack(); // the prompt is up: nothing has heated
+    CHECK_FALSE(CleanupHold::any_held_signal_safe());
+    ToolChangerTestAccess::feed_operator_reply(*tc, mf::Reply::Continue);
+    tc->ack(); // mounted; the heat stage is in flight
+    REQUIRE(CleanupHold::any_held_signal_safe());
+
+    SECTION("teardown sends the off, and moves nothing") {
+        tc->before_disconnect();
+        CHECK(tc->sent_.back() == "SET_HEATER_TEMPERATURE HEATER=extruder3 TARGET=0");
+        CHECK(tc->get_current_action() == AmsAction::IDLE);
+        CHECK_FALSE(CleanupHold::any_held_signal_safe());
+    }
+    SECTION("the link drops: nothing can be sent") {
+        tc->lose();
+        CHECK_FALSE(CleanupHold::any_held_signal_safe());
+    }
+    SECTION("destroyed") {
+        tc.reset();
+        CHECK_FALSE(CleanupHold::any_held_signal_safe());
+    }
+}
+
+TEST_CASE("MedusaHC stops under a live run without deadlocking, and still sends the cleanup",
+          "[toolchanger][mount_feed][medusahc]") {
+    // Heap-allocated so a deadlocked stop() can be abandoned: the stuck thread
+    // holds the backend's mutex for good, so destroying it would hang the run.
+    auto* tc = new AckingChanger(4);
+    tc->feed_status("ready", 0);
+    REQUIRE(tc->load_filament(3).success());
+    tc->ack(); // the prompt is up
+    ToolChangerTestAccess::feed_operator_reply(*tc, mf::Reply::Continue);
+    tc->ack(); // mounted; the heat stage is in flight
+    REQUIRE(tc->is_running());
+
+    auto stopped = std::make_shared<std::promise<void>>();
+    std::future<void> done = stopped->get_future();
+    std::thread stopper([tc, stopped]() {
+        tc->stop();
+        stopped->set_value();
+    });
+    if (done.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+        stopper.detach();
+        FAIL("stop() never returned under a live mount-to-feed run");
+    }
+    stopper.join();
+
+    CHECK_FALSE(tc->is_running());
+    CHECK(tc->sent_.back() == "SET_HEATER_TEMPERATURE HEATER=extruder3 TARGET=0\n"
+                              "SELECT_TOOL TOOL=\"tool T0\"");
+    CHECK(tc->get_current_action() == AmsAction::IDLE);
+    CHECK_FALSE(tc->can_cancel_operation());
+    delete tc;
+}
+
+TEST_CASE("MedusaHC: the dock sensors losing the tool mid-run stop it without a restore",
+          "[toolchanger][mount_feed][medusahc]") {
+    AckingChanger tc(4);
+    tc.set_tool_sensor(toolchanger_addon::resolve_tool_sensor(pin_watch_medusahc_discovery()));
+    tc.feed(pin_watch_frame(0));
+    REQUIRE(tc.load_filament(1).success());
+    tc.ack(); // the prompt is up
+    ToolChangerTestAccess::feed_operator_reply(tc, mf::Reply::Continue);
+    tc.feed(pin_watch_frame(1));
+    tc.ack(); // mounted and confirmed; heating
+    REQUIRE(tc.get_current_action() == AmsAction::HEATING);
+
+    // No swap is running, so -2 means the sensors lost the tool: the carriage
+    // is unknown and no swap may be sent against it.
+    tc.feed(pin_watch_frame(-2));
+    CHECK(tc.sent_.back() == "SET_HEATER_TEMPERATURE HEATER=extruder1 TARGET=0");
+    CHECK(ToolChangerTestAccess::feed_last_toast(tc) ==
+          "Load stopped. Dock sensors cannot tell which tool is mounted.");
+    tc.ack();
+    CHECK_FALSE(tc.can_cancel_operation());
+    // The fault stays on show once the run is over.
+    CHECK(tc.get_system_info().action == AmsAction::ERROR);
+    CHECK(tc.get_system_info().operation_detail == "Sensor Error");
+    CHECK_FALSE(tc.unload_blocked_reason(1).empty());
+}
+
+TEST_CASE("MedusaHC's load prompt asks for the strand where each tool sits",
+          "[toolchanger][mount_feed][medusahc][batch][zero-numbering]") {
+    struct Row {
+        const char* name;
+        int mounted;
+        std::vector<int> slots;
+        bool zero_numbering;
+        const char* text;
+    };
+    const Row rows[] = {
+        {"docked",
+         0,
+         {2},
+         false,
+         "Insert filament into the hot end of Tool 3 while it is docked, then tap Continue"},
+        {"mounted", 2, {2}, false, "Insert filament into Tool 3, then tap Continue"},
+        {"mounted and docked",
+         0,
+         {0, 2},
+         false,
+         "Insert filament into Tool 1 as far as it goes, and into the hot end of Tool 3 while it "
+         "is docked, then tap Continue"},
+        {"tools numbered from 0",
+         0,
+         {0, 2},
+         true,
+         "Insert filament into Tool 0 as far as it goes, and into the hot end of Tool 2 while it "
+         "is docked"},
+    };
+    for (const Row& row : rows) {
+        INFO(row.name);
+        std::optional<ScopedZeroLaneNumbering> zero;
+        if (row.zero_numbering) {
+            zero.emplace();
+        }
+        AckingChanger tc(4);
+        tc.feed_status("ready", row.mounted);
+        if (row.slots.size() == 1) {
+            REQUIRE(tc.load_filament(row.slots.front()).success());
+        } else {
+            REQUIRE(tc.load_filament_batch(row.slots).success());
+        }
+        CHECK(tc.sent_.back().find(std::string("action:prompt_text ") + row.text) !=
+              std::string::npos);
+    }
+}
+
+TEST_CASE("MedusaHC tells the operator to pull the strand once an unload completes",
+          "[toolchanger][mount_feed][medusahc]") {
+    struct Row {
+        const char* name;
+        std::vector<int> slots;
+        int stages; // mount, heat, retract per tool, then the restore
+        const char* toast;
+    };
+    const Row rows[] = {
+        {"one tool", {1}, 4, "Unload complete. Pull the filament out of Tool 2."},
+        {"several", {1, 3}, 7, "Unload complete. Pull the filament out of Tool 2, Tool 4."},
+    };
+    for (const Row& row : rows) {
+        INFO(row.name);
+        AckingChanger tc(4);
+        tc.feed_status("ready", 0);
+        if (row.slots.size() == 1) {
+            REQUIRE(tc.unload_filament(row.slots.front()).success());
+        } else {
+            REQUIRE(tc.unload_filament_batch(row.slots).success());
+        }
+        for (int stage = 0; stage < row.stages; ++stage) {
+            REQUIRE(ToolChangerTestAccess::feed_last_toast(tc).empty());
+            tc.ack();
+        }
+        CHECK(tc.get_current_action() == AmsAction::IDLE);
+        CHECK(ToolChangerTestAccess::feed_last_toast(tc) == row.toast);
+        CHECK(ToolChangerTestAccess::feed_last_toast_severity(tc) ==
+              helix::NoticeSeverity::SUCCESS);
+    }
+}
+
+TEST_CASE("MedusaHC: the sensors' frames move a run past its swaps",
+          "[toolchanger][mount_feed][medusahc]") {
+    AckingChanger tc(4);
+    start_load_to_mount(tc);
+    // The ack can beat the frame that reports the finished swap: the run waits
+    // for the frame rather than judging the reading it already had.
+    tc.ack();
+    CHECK(tc.sent_.back() == mf::prompt_end_gcode() + "\nSELECT_TOOL TOOL=\"tool T1\"");
+    tc.feed(pin_watch_frame(1));
+    CHECK(tc.sent_.back() == "SET_HEATER_TEMPERATURE HEATER=extruder1 TARGET=220\n"
+                             "TEMPERATURE_WAIT SENSOR=extruder1 MINIMUM=218");
+    tc.ack(); // heated
+    tc.ack(); // purged
+    REQUIRE(tc.sent_.back() == "SELECT_TOOL TOOL=\"tool T0\"");
+    tc.feed(pin_watch_frame(1)); // the old tool, still on: not restored yet
+    tc.ack();
+    CHECK(tc.can_cancel_operation());
+    tc.feed(pin_watch_frame(0));
+    CHECK_FALSE(tc.can_cancel_operation());
+    CHECK(ToolChangerTestAccess::feed_last_toast(tc).empty());
+}
+
+TEST_CASE("MedusaHC: a mount the sensors cannot confirm stops the run without a restore",
+          "[toolchanger][mount_feed][medusahc]") {
+    struct Row {
+        const char* name;
+        int reading; // what the sensors report instead of tool 1
+    };
+    for (const Row& row : {Row{"unknown carriage", -2}, Row{"wrong tool", 2}}) {
+        INFO(row.name);
+        AckingChanger tc(4);
+        start_load_to_mount(tc);
+        tc.feed(pin_watch_frame(row.reading));
+        tc.ack();
+        ToolChangerTestAccess::feed_swap_check_elapsed(tc);
+        CHECK(tc.sent_.back() == "SET_HEATER_TEMPERATURE HEATER=extruder1 TARGET=0");
+        CHECK(std::find(tc.sent_.begin(), tc.sent_.end(), "SELECT_TOOL TOOL=\"tool T0\"") ==
+              tc.sent_.end());
+        CHECK(ToolChangerTestAccess::feed_last_toast(tc) ==
+              "Load stopped. Dock sensors cannot tell which tool is mounted.");
+        tc.ack();
+        CHECK_FALSE(tc.can_cancel_operation());
+        if (row.reading == -2) {
+            CHECK(tc.get_system_info().action == AmsAction::ERROR);
+            CHECK_FALSE(tc.unload_blocked_reason(1).empty());
+        }
+    }
+}
+
+TEST_CASE("MedusaHC: a fault the controller reports mid-run stops it",
+          "[toolchanger][mount_feed][medusahc]") {
+    struct Row {
+        const char* name;
+        bool mid_swap; // else while the prompt is up
+    };
+    for (const Row& row : {Row{"at the prompt", false}, Row{"during the swap", true}}) {
+        INFO(row.name);
+        AckingChanger tc(4);
+        tc.set_tool_sensor(toolchanger_addon::resolve_tool_sensor(irbis_medusahc_discovery()));
+        tc.feed(json{{"medusahc", {{"current_tool", 0}, {"sensor_error", false}}}});
+        REQUIRE(tc.load_filament(1).success());
+        tc.ack(); // the prompt is up
+        if (row.mid_swap) {
+            ToolChangerTestAccess::feed_operator_reply(tc, mf::Reply::Continue);
+            REQUIRE(tc.get_current_action() == AmsAction::SELECTING); // the Mount stage
+        }
+        // The flag is the controller's own word: a fault even mid-swap.
+        tc.feed(json{{"medusahc", {{"sensor_error", true}}}});
+        if (row.mid_swap) {
+            CHECK(tc.sent_.back() == "SET_HEATER_TEMPERATURE HEATER=extruder1 TARGET=0");
+            tc.ack();
+            CHECK(tc.get_system_info().action == AmsAction::ERROR);
+            CHECK(tc.get_system_info().operation_detail == "Sensor Error");
+        } else {
+            CHECK(tc.sent_.back() == mf::prompt_end_gcode());
+        }
+    }
+}
+
+TEST_CASE("MedusaHC: a cleanup that sends no swap is no cover for a -2",
+          "[toolchanger][mount_feed][medusahc]") {
+    AckingChanger tc(4);
+    tc.set_tool_sensor(toolchanger_addon::resolve_tool_sensor(pin_watch_medusahc_discovery()));
+    tc.feed(pin_watch_frame(1));
+    REQUIRE(tc.load_filament(1).success()); // already mounted: nothing to restore
+    tc.ack();                               // the prompt is up
+    ToolChangerTestAccess::feed_operator_reply(tc, mf::Reply::Continue);
+    REQUIRE(tc.cancel().success());
+    REQUIRE(tc.sent_.back() == "SET_HEATER_TEMPERATURE HEATER=extruder1 TARGET=0");
+
+    tc.feed(pin_watch_frame(-2));
+    CHECK_FALSE(tc.unload_blocked_reason(1).empty());
+}

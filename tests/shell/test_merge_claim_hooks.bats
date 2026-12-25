@@ -1,0 +1,113 @@
+#!/usr/bin/env bats
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Tests for the claim that .githooks takes while a merge holds the tree.
+
+load helpers
+
+REPO_ROOT="$(cd "${BATS_TEST_DIRNAME}/../.." && pwd)"
+
+# A miniature repo carrying this checkout's hooks, its helix-claim, and two
+# branches that merge cleanly.
+setup() {
+    FIX="$BATS_TEST_TMPDIR/fix"
+    mkdir -p "$FIX"
+    cd "$FIX" || return 1
+    git init -q .
+    git config user.email t@example.com
+    git config user.name tester
+    mkdir -p scripts .githooks/lib
+    cp "$REPO_ROOT/scripts/helix-claim" scripts/.real-claim
+    # A shim so a test can assert the hook actually invoked helix-claim, rather
+    # than only that no claim survived - which is also true if it never ran.
+    CALLS="$BATS_TEST_TMPDIR/claim-calls.log"
+    export CALLS
+    printf '#!/bin/sh\necho "$*" >> "%s"\nexec "%s/scripts/.real-claim" "$@"\n' \
+        "$CALLS" "$FIX" > scripts/helix-claim
+    cp "$REPO_ROOT/.githooks/pre-commit" "$REPO_ROOT/.githooks/pre-merge-commit" \
+       "$REPO_ROOT/.githooks/post-merge" "$REPO_ROOT/.githooks/post-commit" .githooks/
+    cp "$REPO_ROOT/.githooks/lib/claim-tree.sh" .githooks/lib/
+    chmod +x scripts/helix-claim scripts/.real-claim .githooks/pre-merge-commit .githooks/post-merge \
+             .githooks/post-commit
+    git config core.hooksPath "$FIX/.githooks"
+    export HELIX_CLAIM_DIR="$BATS_TEST_TMPDIR/claims"
+
+    echo base > f.txt
+    git add f.txt
+    git commit -qm base --no-verify
+    git checkout -qb side
+    echo side > side.txt
+    git add side.txt
+    git commit -qm side --no-verify
+    git checkout -q -
+    echo main > main.txt
+    git add main.txt
+    git commit -qm mainline --no-verify
+}
+
+# The setup commits run post-commit, so a count is only meaningful against a log
+# that starts empty at the operation under test.
+reset_calls() {
+    : > "$CALLS"
+}
+
+# A live process that is not the git process, to stand in for a peer session.
+start_peer() {
+    sleep 120 &
+    PEER_PID=$!
+    scripts/.real-claim take worktree:fix "peer session" --pid "$PEER_PID" >/dev/null
+}
+
+teardown() {
+    [ -n "${PEER_PID:-}" ] && kill "$PEER_PID" 2>/dev/null
+    return 0
+}
+
+@test "a clean merge claims the tree and releases it again" {
+    reset_calls
+    run git -c merge.autoStash=false merge --no-ff side -m "merge side"
+    [ "$status" -eq 0 ]
+    # Assert the hook ran, not merely that nothing survived it.
+    run grep -c '^take worktree:fix' "$CALLS"
+    [ "$output" -eq 1 ]
+    run grep -c '^release-if-owned-by' "$CALLS"
+    [ "$output" -eq 1 ]
+    run scripts/.real-claim list
+    contains "no claims" "$output"
+}
+
+@test "a clean merge does not steal a claim another session holds" {
+    start_peer
+    reset_calls
+    run git -c merge.autoStash=false merge --no-ff side -m "merge side"
+    [ "$status" -eq 0 ]
+    contains "Another session is working in this tree" "$output"
+    run scripts/.real-claim list
+    contains "peer session" "$output"
+    # It looked, and declined to take.
+    run grep -c '^check worktree:fix' "$CALLS"
+    [ "$output" -ge 1 ]
+    run grep -c '^take worktree:fix' "$CALLS"
+    [ "$output" -eq 0 ]
+}
+
+@test "HELIX_CLAIM_STRICT refuses the merge instead of warning" {
+    start_peer
+    before="$(git rev-parse HEAD)"
+    HELIX_CLAIM_STRICT=1 run git -c merge.autoStash=false merge --no-ff side -m "merge side"
+    contains "Refusing" "$output"
+    [ "$before" = "$(git rev-parse HEAD)" ]
+    git merge --abort 2>/dev/null || true
+}
+
+@test "a claim this session already holds is not reported as a foreign holder" {
+    scripts/helix-claim take worktree:fix "this session" --pid $$ >/dev/null
+    reset_calls
+    run git -c merge.autoStash=false merge --no-ff side -m "merge side"
+    [ "$status" -eq 0 ]
+    lacks "Another session is working in this tree" "$output"
+    # It is left in place, not taken over and not dropped.
+    run scripts/.real-claim check worktree:fix
+    contains "this session" "$output"
+}
+

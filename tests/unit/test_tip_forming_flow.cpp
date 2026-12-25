@@ -1,0 +1,227 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+/**
+ * @file test_tip_forming_flow.cpp
+ * @brief The passes of a tip forming tune: what each event sends, and what every
+ *        ending puts back (#2187).
+ *
+ * Run with: ./build/bin/helix-tests "[tip_forming_flow]"
+ */
+
+#include "tip_forming_flow.h"
+
+#include "../catch_amalgamated.hpp"
+
+using namespace helix;
+using namespace helix::tip;
+using Catch::Approx;
+
+namespace {
+
+constexpr int kLane = 0;
+
+TipFormSetup setup(bool form_tip_on = true) {
+    TipFormSetup s;
+    s.slot = kLane;
+    s.print_temp_c = 220;
+    s.min_temp_c = 180;
+    s.zones = *hotend_zones({21.0f, 24.5f, 19.0f});
+    s.loaded = TipFormValues{};
+    s.first = suggest(s.zones, 220, s.loaded);
+    s.form_tip_on = form_tip_on;
+    return s;
+}
+
+/// One pass from Confirm to Judge with the lane not in the toolhead.
+void run_pass(TipFormFlow& f) {
+    REQUIRE(f.stage() == TipFormStage::Confirm);
+    (void)f.confirmed(-1);
+    (void)f.op_finished(true, "");
+    (void)f.op_finished(true, "");
+    (void)f.op_finished(true, "");
+    REQUIRE(f.stage() == TipFormStage::Judge);
+}
+
+} // namespace
+
+TEST_CASE("a failed operation stops the pass and keeps the error", "[tip_forming_flow]") {
+    TipFormFlow f(setup(false));
+    (void)f.start_pass();
+    (void)f.confirmed(-1);
+    (void)f.op_finished(true, "");
+    REQUIRE(f.stage() == TipFormStage::Forming);
+    CHECK(f.op_finished(false, "Hub not clear").empty());
+    CHECK(f.stage() == TipFormStage::Failed);
+    CHECK(f.error() == "Hub not clear");
+
+    const TipFormActions out = f.leave();
+    CHECK(out.apply_loaded);
+    CHECK(out.form_tip == 0);
+    CHECK(out.release_heat);
+    CHECK(f.ended());
+}
+
+TEST_CASE("try again adopts the adjusted values only once a pass runs them", "[tip_forming_flow]") {
+    TipFormFlow f(setup(/*form_tip_on=*/false));
+    (void)f.start_pass();
+    run_pass(f);
+    (void)f.judged(TipShape::Blob);
+    REQUIRE(f.stage() == TipFormStage::Result);
+    CHECK(f.last_adjustment().next.cooling_moves == 10);
+
+    (void)f.try_again();
+    CHECK(f.stage() == TipFormStage::Confirm);
+    CHECK(f.next_values().cooling_moves == 10);
+    CHECK(f.next_values().toolchange_temp == Approx(185.0f));
+
+    SECTION("run: a lane already in the toolhead goes straight to forming") {
+        const TipFormActions a = f.confirmed(kLane);
+        CHECK(a.apply);
+        CHECK(a.form_tip == 1); // every pass switches it on while it was off
+        CHECK(a.load_slot == -1);
+        CHECK(a.unload_slot == kLane);
+        CHECK(f.stage() == TipFormStage::Forming);
+        CHECK(f.values().cooling_moves == 10);
+        CHECK(f.pass() == 2);
+    }
+    SECTION("never run: a save writes the pass that ran") {
+        SECTION("refused") {
+            (void)f.refused("Put the strand back");
+        }
+        SECTION("backed out of") {
+            (void)f.back();
+        }
+        REQUIRE(f.stage() == TipFormStage::Result);
+        CHECK(f.values().cooling_moves == 8);
+        CHECK(f.save(false).save);
+        CHECK(f.values().cooling_moves == 8);
+    }
+}
+
+TEST_CASE("leaving restores what the firmware had unless it was saved", "[tip_forming_flow]") {
+    TipFormFlow untouched(setup(/*form_tip_on=*/false));
+    CHECK(untouched.leave().empty());
+    CHECK(untouched.ended());
+
+    TipFormFlow f(setup(/*form_tip_on=*/false));
+    (void)f.start_pass();
+    run_pass(f);
+    SECTION("unsaved: values and form_tip go back") {
+        const TipFormActions out = f.leave();
+        CHECK(out.apply_loaded);
+        CHECK(out.form_tip == 0);
+        CHECK(out.release_heat);
+        CHECK_FALSE(out.save);
+    }
+    SECTION("saved with tip forming turned on: both stay") {
+        (void)f.judged(TipShape::CleanTaper);
+        const TipFormActions saved = f.save(true);
+        CHECK(saved.save);
+        CHECK(saved.save_form_tip_on);
+        CHECK(saved.apply); // the firmware runs what is saved, restarted since or not
+        CHECK(saved.form_tip == 1);
+        CHECK(f.save_finished(true, "").record);
+        CHECK(f.stage() == TipFormStage::Saved);
+        const TipFormActions out = f.leave();
+        CHECK_FALSE(out.apply_loaded);
+        CHECK(out.form_tip == -1);
+        CHECK(out.release_heat);
+    }
+    SECTION("saved with tip forming left off: it goes back off") {
+        (void)f.judged(TipShape::CleanTaper);
+        const TipFormActions saved = f.save(false);
+        CHECK_FALSE(saved.save_form_tip_on);
+        CHECK(saved.apply);
+        CHECK(saved.form_tip == -1);
+        (void)f.save_finished(true, "");
+        const TipFormActions out = f.leave();
+        CHECK_FALSE(out.apply_loaded);
+        CHECK(out.form_tip == 0);
+    }
+    SECTION("a failed save returns to the result with the error") {
+        (void)f.judged(TipShape::CleanTaper);
+        (void)f.save(false);
+        CHECK_FALSE(f.save_finished(false, "no [AFC_form_tip] section").record);
+        CHECK(f.stage() == TipFormStage::Result);
+        CHECK(f.error() == "no [AFC_form_tip] section");
+        CHECK(f.leave().apply_loaded);
+    }
+}
+
+TEST_CASE("an interruption puts the values back once and moves nothing more",
+          "[tip_forming_flow]") {
+    struct Row {
+        const char* name;
+        bool between_passes;
+        bool firmware_restarted;
+    };
+    const Row row = GENERATE(Row{"print starts mid-pass", false, false},
+                             Row{"print starts between passes", true, false},
+                             Row{"firmware restart", false, true});
+    INFO(row.name);
+    TipFormFlow f(setup(/*form_tip_on=*/false));
+    (void)f.start_pass();
+    if (row.between_passes) {
+        run_pass(f);
+        (void)f.judged(TipShape::Blob);
+    } else {
+        (void)f.confirmed(-1);
+        REQUIRE(f.stage() == TipFormStage::Loading);
+    }
+    const TipFormActions out = f.interrupted("A print started", row.firmware_restarted);
+    CHECK(f.stage() == TipFormStage::Failed);
+    CHECK(out.load_slot == -1);
+    CHECK(out.unload_slot == -1);
+    if (row.firmware_restarted) {
+        CHECK(out.empty()); // the restart already put them back
+    } else {
+        CHECK(out.apply_loaded);
+        CHECK(out.form_tip == 0);
+    }
+    CHECK(f.op_finished(true, "").empty());
+    CHECK(f.stage() == TipFormStage::Failed);
+    const TipFormActions left = f.leave();
+    CHECK_FALSE(left.apply_loaded);
+    CHECK(left.form_tip == -1);
+}
+
+TEST_CASE("abandoning mid-save keeps the values being saved", "[tip_forming_flow]") {
+    TipFormFlow f(setup(false));
+    (void)f.start_pass();
+    run_pass(f);
+    (void)f.judged(TipShape::CleanTaper);
+    (void)f.save(false);
+    const TipFormActions out = f.abandon();
+    CHECK_FALSE(out.apply_loaded);
+    CHECK_FALSE(out.record);
+    CHECK(f.ended());
+}
+
+TEST_CASE("abandoning mid-operation ends the tune at once", "[tip_forming_flow]") {
+    TipFormFlow f(setup(false));
+    (void)f.start_pass();
+    (void)f.confirmed(-1);
+    const TipFormActions out = f.abandon();
+    CHECK(out.apply_loaded);
+    CHECK(out.form_tip == 0);
+    CHECK(f.ended());
+    CHECK(f.abandon().empty());
+}
+
+TEST_CASE("a tune is refused in the order the reasons matter", "[tip_forming_flow]") {
+    CHECK(tip_form_refusal(PrintState::Printing, false, false, true, false, true) ==
+          TipFormRefusal::JobHoldsMachine);
+    CHECK(tip_form_refusal(PrintState::Paused, true, true, false, true, false) ==
+          TipFormRefusal::JobHoldsMachine);
+    CHECK(tip_form_refusal(PrintState::Idle, false, true, false, true, false) ==
+          TipFormRefusal::NotReady);
+    CHECK(tip_form_refusal(PrintState::Idle, true, false, false, true, false) ==
+          TipFormRefusal::NoTipForming);
+    CHECK(tip_form_refusal(PrintState::Idle, true, true, true, true, false) ==
+          TipFormRefusal::CutterInUse);
+    CHECK(tip_form_refusal(PrintState::Idle, true, true, false, false, false) ==
+          TipFormRefusal::NoLane);
+    CHECK(tip_form_refusal(PrintState::Idle, true, true, false, true, true) ==
+          TipFormRefusal::SystemBusy);
+    CHECK(tip_form_refusal(PrintState::Idle, true, true, false, true, false) == TipFormRefusal::Ok);
+}

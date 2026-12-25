@@ -1,0 +1,63 @@
+#!/usr/bin/env bats
+# SPDX-License-Identifier: GPL-3.0-or-later
+# platform_place_service in hooks-snapmaker-u1.sh (prestonbrown/helixscreen#2326).
+
+WORKTREE_ROOT="$(cd "$BATS_TEST_DIRNAME/../.." && pwd)"
+HOOK="$WORKTREE_ROOT/assets/config/platform/hooks-snapmaker-u1.sh"
+
+setup() {
+    load helpers
+    export HELIX_CGROUP_ROOT="$BATS_TEST_TMPDIR/cgroup"
+    export HELIX_PROC_ROOT="$BATS_TEST_TMPDIR/proc"
+    export LOGFILE="$BATS_TEST_TMPDIR/launcher.log"
+    mkdir -p "$HELIX_CGROUP_ROOT/ext/firmware-config" "$HELIX_PROC_ROOT"
+    : > "$HELIX_CGROUP_ROOT/cgroup.procs"
+    echo 67108864 > "$HELIX_CGROUP_ROOT/ext/firmware-config/memory.max"
+}
+
+# Run the hook in a shell whose /proc/<pid>/cgroup holds the lines "$@", as the
+# init script does. The shell prints its pid first, then whatever the hook says.
+place_from() {
+    run sh -c '
+        hook=$1; shift
+        mkdir -p "$HELIX_PROC_ROOT/$$"
+        printf "%s\n" "$@" > "$HELIX_PROC_ROOT/$$/cgroup"
+        echo "pid=$$"
+        . "$hook"
+        platform_place_service
+        echo after
+    ' _ "$HOOK" "$@"
+    shell_pid=${lines[0]#pid=}
+}
+
+@test "a start from a capped service cgroup moves the init shell to the root cgroup" {
+    place_from "0::/ext/firmware-config"
+    [ "$status" -eq 0 ]
+    [ "$(cat "$HELIX_CGROUP_ROOT/cgroup.procs")" = "$shell_pid" ]
+    contains "Left cgroup /ext/firmware-config (memory.max 67108864)" "$output"
+    grep -q '\[helix-init\] Left cgroup /ext/firmware-config (memory.max 67108864)' "$LOGFILE"
+}
+
+@test "a host already in the root cgroup, on cgroup v1, or without a v2 mount moves nothing" {
+    local name a b
+    while IFS='|' read -r name a b; do
+        : > "$HELIX_CGROUP_ROOT/cgroup.procs"
+        [ "$name" != "no v2 mount" ] || rm "$HELIX_CGROUP_ROOT/cgroup.procs"
+        place_from "$a" ${b:+"$b"}
+        [ "$status" -eq 0 ] && [ ! -s "$HELIX_CGROUP_ROOT/cgroup.procs" ] && [ "${#lines[@]}" -eq 2 ] &&
+            [ ! -e "$LOGFILE" ] || { echo "row: $name: $output"; return 1; }
+    done <<'ROWS'
+already at root|0::/
+cgroup v1|4:memory:/apps|1:name=systemd:/
+no v2 mount|0::/ext/firmware-config
+ROWS
+}
+
+@test "a refused move is logged and the start goes on" {
+    rm "$HELIX_CGROUP_ROOT/cgroup.procs"
+    ln -s /dev/full "$HELIX_CGROUP_ROOT/cgroup.procs"
+    place_from "0::/ext/firmware-config"
+    [ "$status" -eq 0 ]
+    contains "Could not leave cgroup /ext/firmware-config" "$output"
+    [ "${lines[${#lines[@]}-1]}" = after ]
+}

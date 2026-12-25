@@ -1,0 +1,330 @@
+// Copyright (C) 2025-2026 356C LLC
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include "tube_router.h"
+
+#include <algorithm>
+#include <cmath>
+#include <string>
+#include <vector>
+
+#include "../catch_amalgamated.hpp"
+
+using namespace helix::ui::tuberoute;
+using helix::ui::pathgeo::FilamentPath;
+using helix::ui::pathgeo::path_length;
+using helix::ui::pathgeo::path_point_at;
+
+namespace {
+
+// Buses with their own storage, so a scenario can be returned by value.
+struct Scenario {
+    std::string name;
+    std::vector<std::vector<PathPoint>> src;
+    std::vector<std::vector<PathPoint>> dst;
+    std::vector<Bus> buses;
+    RouterConfig cfg;
+
+    void add(std::vector<PathPoint> s, std::vector<PathPoint> d) {
+        src.push_back(std::move(s));
+        dst.push_back(std::move(d));
+    }
+    const Bus* bind() {
+        buses.clear();
+        for (size_t i = 0; i < src.size(); ++i)
+            buses.push_back(Bus{src[i].data(), dst[i].data(), (int)src[i].size()});
+        return buses.data();
+    }
+    int bus_count() const {
+        return (int)src.size();
+    }
+    int trace_count() const {
+        int n = 0;
+        for (auto& s : src)
+            n += (int)s.size();
+        return n;
+    }
+};
+
+std::vector<PathPoint> row(float x0, float step, int n, float y) {
+    std::vector<PathPoint> v;
+    for (int i = 0; i < n; ++i)
+        v.push_back({x0 + step * (float)i, y});
+    return v;
+}
+
+std::vector<PathPoint> entries(float cx, float y, int n, float pitch) {
+    std::vector<PathPoint> v((size_t)n);
+    spread_entries(cx, y, n, pitch, v.data());
+    return v;
+}
+
+RouterConfig base_cfg() {
+    RouterConfig c;
+    c.clearance = 12.0f;
+    c.fillet_r = 8.0f;
+    c.lead_in = 10.0f;
+    c.lead_out = 10.0f;
+    return c;
+}
+
+Scenario bt4_hub() {
+    Scenario s{"bt4_hub", {}, {}, {}, base_cfg()};
+    s.add(row(200, 60, 4, 40), entries(290, 300, 4, 14));
+    return s;
+}
+
+Scenario bt8_narrow_hub() {
+    Scenario s{"bt8_narrow_hub", {}, {}, {}, base_cfg()};
+    s.add(row(100, 60, 8, 40), entries(310, 400, 8, 12));
+    return s;
+}
+
+Scenario two_units_shared_hub() {
+    Scenario s{"two_units_shared_hub", {}, {}, {}, base_cfg()};
+    s.cfg.group_gap = 24.0f;
+    auto hub = entries(320, 380, 8, 14);
+    s.add(row(100, 40, 4, 40), {hub.begin(), hub.begin() + 4});
+    s.add(row(420, 40, 4, 40), {hub.begin() + 4, hub.end()});
+    return s;
+}
+
+Scenario fleet12_hub() {
+    Scenario s{"fleet12_hub", {}, {}, {}, base_cfg()};
+    s.cfg.group_gap = 20.0f;
+    auto hub = entries(400, 440, 12, 12);
+    for (int u = 0; u < 3; ++u)
+        s.add(row(60.0f + 280.0f * (float)u, 40, 4, 40),
+              {hub.begin() + 4 * u, hub.begin() + 4 * (u + 1)});
+    return s;
+}
+
+// Points every half pixel along the filleted path the caller draws.
+std::vector<PathPoint> samples(const Trace& t, float fillet_r) {
+    FilamentPath p;
+    trace_to_path(t, fillet_r, p);
+    std::vector<PathPoint> v;
+    float len = path_length(p);
+    for (float d = 0.0f; d <= len; d += 0.5f)
+        v.push_back(path_point_at(p, d));
+    v.push_back(path_point_at(p, len));
+    return v;
+}
+
+// Least distance between two traces, to within a quarter pixel.
+float trace_gap(const Trace& a, const Trace& b, float fillet_r) {
+    auto sa = samples(a, fillet_r);
+    auto sb = samples(b, fillet_r);
+    float best = 1e9f;
+    for (auto& p : sa)
+        for (auto& q : sb)
+            best = std::min(best, std::hypot(p.x - q.x, p.y - q.y));
+    return best;
+}
+
+float min_gap(const std::vector<Trace>& t, float fillet_r) {
+    float best = 1e9f;
+    for (size_t i = 0; i < t.size(); ++i)
+        for (size_t j = i + 1; j < t.size(); ++j)
+            best = std::min(best, trace_gap(t[i], t[j], fillet_r));
+    return best;
+}
+
+// Every leg vertical, horizontal or at the trace's slope.
+bool octilinear(const Trace& t) {
+    for (int i = 0; i + 1 < t.count; ++i) {
+        float dx = t.pts[i + 1].x - t.pts[i].x;
+        float dy = t.pts[i + 1].y - t.pts[i].y;
+        if (std::fabs(dx) < 1e-4f || std::fabs(dy) < 1e-4f)
+            continue;
+        if (std::fabs(std::fabs(dy / dx) - t.slope) > 1e-3f || t.slope <= 0.0f)
+            return false;
+    }
+    return true;
+}
+
+// X where the polyline crosses height @p y, or NAN when it does not.
+float x_at(const Trace& t, float y) {
+    for (int i = 0; i + 1 < t.count; ++i) {
+        PathPoint a = t.pts[i], b = t.pts[i + 1];
+        if (y < std::min(a.y, b.y) || y > std::max(a.y, b.y) || a.y == b.y)
+            continue;
+        return a.x + (b.x - a.x) * (y - a.y) / (b.y - a.y);
+    }
+    return NAN;
+}
+
+// At every shared height, trace i stays left of trace i + 1.
+bool keeps_order(const std::vector<Trace>& t) {
+    for (float y = 0.0f; y < 500.0f; y += 1.0f) {
+        float prev = -1e9f;
+        for (auto& tr : t) {
+            float x = x_at(tr, y);
+            if (std::isnan(x))
+                continue;
+            if (x <= prev)
+                return false;
+            prev = x;
+        }
+    }
+    return true;
+}
+
+struct Routed {
+    RouteStatus status;
+    RouteReport report;
+    std::vector<Trace> traces;
+};
+
+Routed route(Scenario& s) {
+    Routed r;
+    r.traces.resize((size_t)s.trace_count());
+    r.status = plan_routes(s.bind(), s.bus_count(), s.cfg, r.traces.data(), (int)r.traces.size(),
+                           &r.report);
+    return r;
+}
+
+void check_well_formed(Scenario& s, const Routed& r) {
+    INFO(s.name);
+    REQUIRE(r.status == RouteStatus::Ok);
+    int k = 0;
+    for (size_t b = 0; b < s.src.size(); ++b) {
+        for (size_t l = 0; l < s.src[b].size(); ++l, ++k) {
+            const Trace& t = r.traces[(size_t)k];
+            CHECK(t.bus == (int)b);
+            CHECK(t.lane == (int)l);
+            CHECK(t.pts[0].x == s.src[b][l].x);
+            CHECK(t.pts[0].y == s.src[b][l].y);
+            CHECK(t.pts[t.count - 1].y == s.dst[b][l].y);
+            CHECK(std::fabs(t.pts[t.count - 1].x - s.dst[b][l].x) < 0.5f);
+            CHECK(t.bends() <= 2);
+            CHECK(octilinear(t));
+        }
+    }
+    CHECK(keeps_order(r.traces));
+    CHECK(min_gap(r.traces, s.cfg.fillet_r) >= s.cfg.clearance - 0.3f);
+}
+
+} // namespace
+
+// ---- Alignment ----------------------------------------------------------------
+
+TEST_CASE("tube router: alignment puts the jog under the source or over the sink",
+          "[tube_router]") {
+    PathPoint src[] = {{100, 0}};
+    PathPoint dst[] = {{140, 200}};
+    Bus bus{src, dst, 1};
+    RouterConfig c;
+    c.clearance = 10.0f;
+    c.fillet_r = 0.0f;
+    c.lead_in = 5.0f;
+    c.lead_out = 7.0f;
+    Trace t[1];
+
+    c.align = 0.0f;
+    REQUIRE(plan_routes(&bus, 1, c, t, 1) == RouteStatus::Ok);
+    CHECK(t[0].pts[1].y == Catch::Approx(5.0f));
+    CHECK(t[0].pts[2].y == Catch::Approx(45.0f));
+
+    c.align = 1.0f;
+    REQUIRE(plan_routes(&bus, 1, c, t, 1) == RouteStatus::Ok);
+    CHECK(t[0].pts[2].y == Catch::Approx(193.0f));
+    CHECK(t[0].pts[1].y == Catch::Approx(153.0f));
+}
+
+// ---- Fallbacks and failures ----------------------------------------------------
+
+TEST_CASE("tube router: a short canvas takes the first slope that fits, then level",
+          "[tube_router]") {
+    // One lane jogging 100 px with 70 px of height: 45 degrees needs 100 + leads.
+    PathPoint src[] = {{100, 0}};
+    PathPoint dst[] = {{200, 70}};
+    Bus bus{src, dst, 1};
+    RouterConfig c;
+    c.clearance = 10.0f;
+    c.fillet_r = 0.0f;
+    c.lead_in = 5.0f;
+    c.lead_out = 5.0f;
+    Trace t[1];
+    RouteReport rep;
+
+    const float fits_third[] = {1.0f, 0.75f, 0.5f, 0.4f};
+    REQUIRE(plan_routes_ladder(&bus, 1, c, fits_third, 4, false, t, 1, &rep) == RouteStatus::Ok);
+    CHECK(rep.slope == 0.5f);
+
+    const float too_steep[] = {1.0f, 0.75f};
+    CHECK(plan_routes_ladder(&bus, 1, c, too_steep, 2, false, t, 1, &rep) == RouteStatus::NoRoom);
+    CHECK(rep.slope == 1.0f); // a failure reports the first slope's attempt
+    REQUIRE(plan_routes_ladder(&bus, 1, c, too_steep, 2, true, t, 1, &rep) == RouteStatus::Ok);
+    CHECK(rep.slope == 0.0f);
+    CHECK(t[0].pts[1].y == t[0].pts[2].y);
+
+    const float flat[] = {0.0f};
+    CHECK(plan_routes_ladder(&bus, 1, c, flat, 1, true, t, 1) == RouteStatus::BadInput);
+    CHECK(plan_routes_ladder(&bus, 1, c, nullptr, 0, true, t, 1) == RouteStatus::BadInput);
+
+    // plan_routes: its own fallbacks are alt_slope, then horizontal.
+    c.allow_horizontal = false;
+    CHECK(plan_routes(&bus, 1, c, t, 1, &rep) == RouteStatus::NoRoom);
+    CHECK(rep.required_bottom == Catch::Approx(110.0f));
+    c.alt_slope = 0.5f; // 50 px of jog height fits in 60
+    REQUIRE(plan_routes(&bus, 1, c, t, 1, &rep) == RouteStatus::Ok);
+    CHECK(rep.slope == 0.5f);
+    CHECK(octilinear(t[0]));
+    c.alt_slope = 0.0f;
+    c.allow_horizontal = true;
+    REQUIRE(plan_routes(&bus, 1, c, t, 1, &rep) == RouteStatus::Ok);
+    CHECK(rep.slope == 0.0f);
+    CHECK(t[0].pts[1].y == t[0].pts[2].y);
+}
+
+TEST_CASE("tube router: horizontal jogs in one bus stack a pitch apart", "[tube_router]") {
+    Scenario s = bt4_hub();
+    for (auto& p : s.dst[0])
+        p.y = 120.0f; // too shallow for 45 degrees
+    s.cfg.align = 0.0f;
+    Routed r = route(s);
+    check_well_formed(s, r);
+    REQUIRE(r.report.slope == 0.0f);
+    // Lanes 0 and 1 jog right: lane 1 (ahead) turns first, lane 0 one pitch below.
+    CHECK(r.traces[0].pts[1].y - r.traces[1].pts[1].y == Catch::Approx(12.0f));
+    CHECK(r.traces[3].pts[1].y - r.traces[2].pts[1].y == Catch::Approx(12.0f));
+}
+
+TEST_CASE("tube router: entries closer than the clearance fail and name the pair",
+          "[tube_router]") {
+    Scenario s = bt4_hub();
+    s.dst[0] = entries(290, 300, 4, 8); // pitch 8 under a 12 px clearance
+    Routed r = route(s);
+    CHECK(r.status == RouteStatus::Clearance);
+    CHECK(r.report.pair_a >= 0);
+    CHECK(r.report.pair_b == r.report.pair_a + 1);
+}
+
+// ---- Height query ----------------------------------------------------------------
+
+TEST_CASE("tube router: the span query agrees with the planner", "[tube_router]") {
+    Scenario all[] = {bt4_hub(), bt8_narrow_hub(), two_units_shared_hub(), fleet12_hub()};
+    for (auto& s : all) {
+        INFO(s.name);
+        s.cfg.allow_horizontal = false;
+        float span = required_span(s.bind(), s.bus_count(), s.cfg);
+        REQUIRE(span > 0.0f);
+        for (auto& d : s.dst)
+            for (auto& p : d)
+                p.y = 40.0f + span + 0.5f;
+        CHECK(route(s).status == RouteStatus::Ok);
+        for (auto& d : s.dst)
+            for (auto& p : d)
+                p.y = 40.0f + span - 2.0f;
+        CHECK(route(s).status == RouteStatus::NoRoom);
+    }
+}
+
+TEST_CASE("tube router: span query refuses sources closer than the clearance", "[tube_router]") {
+    auto s = row(100, 8, 3, 0);
+    auto d = row(200, 20, 3, 0);
+    Bus bus{s.data(), d.data(), 3};
+    RouterConfig c = base_cfg();
+    CHECK(required_span(&bus, 1, c) < 0.0f);
+}

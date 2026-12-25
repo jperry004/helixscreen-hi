@@ -1,0 +1,174 @@
+// Copyright (C) 2025-2026 356C LLC
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Both view modes render through bed_mesh_renderer_render_to_buffer, and the 2D heatmap's
+// drawing and touch hit-testing share one cell layout.
+
+#include "../test_helpers/sample_checks.h"
+#include "bed_mesh_buffer.h"
+#include "bed_mesh_internal.h"
+#include "bed_mesh_overlays.h"
+#include "bed_mesh_renderer.h"
+
+#include <cmath>
+
+#include "../catch_amalgamated.hpp"
+
+using Catch::Approx;
+using helix::BedMeshRenderMode;
+using helix::mesh::PixelBuffer;
+
+#if HELIX_HAS_BED_MESH_3D
+namespace {
+
+constexpr int W = 200;
+constexpr int H = 160;
+constexpr uint8_t kBg = 7; // distinct from every gradient color
+
+struct Renderer {
+    bed_mesh_renderer_t* r = bed_mesh_renderer_create();
+    float rows[3][3] = {{0.0f, 0.1f, 0.2f}, {0.1f, 0.2f, 0.3f}, {0.2f, 0.3f, 0.4f}};
+    Renderer() {
+        const float* p[3] = {rows[0], rows[1], rows[2]};
+        bed_mesh_renderer_set_mesh_data(r, p, 3, 3);
+    }
+    ~Renderer() {
+        bed_mesh_renderer_destroy(r);
+    }
+};
+
+bool is_bg(const PixelBuffer& buf, int x, int y) {
+    const uint8_t* px = buf.pixel_at(x, y);
+    return px[0] == kBg && px[1] == kBg && px[2] == kBg;
+}
+
+PixelBuffer render(bed_mesh_renderer_t* r) {
+    PixelBuffer buf(W, H);
+    bed_mesh_render_colors_t colors{kBg, kBg, kBg, 90, 90, 90};
+    REQUIRE(bed_mesh_renderer_render_to_buffer(r, buf, colors));
+    return buf;
+}
+
+} // namespace
+
+TEST_CASE("2D heatmap renders every cell into the buffer", "[bed_mesh]") {
+    Renderer m;
+    bed_mesh_renderer_set_render_mode(m.r, BedMeshRenderMode::Force2D);
+    PixelBuffer buf = render(m.r);
+
+    REQUIRE(buf.info.heatmap);
+    const auto l = helix::mesh::compute_heatmap_layout(buf.info.rows, buf.info.cols, W, H);
+    REQUIRE(l.valid);
+    REQUIRE(l.cells_x == 2);
+    REQUIRE(l.cells_y == 2);
+    for (int row = 0; row < l.cells_y; row++) {
+        for (int col = 0; col < l.cells_x; col++) {
+            int cx = l.grid_x + col * l.cell_w + l.cell_w / 2;
+            int cy = l.grid_y + row * l.cell_h + l.cell_h / 4;
+            INFO("cell " << row << "," << col);
+            REQUIRE_FALSE(is_bg(buf, cx, cy));
+        }
+    }
+}
+
+TEST_CASE("Touch on a stale larger heatmap never indexes past a smaller mesh", "[bed_mesh]") {
+    Renderer m;
+    const auto stale = helix::mesh::compute_heatmap_layout(5, 5, W, H);
+    // Cell (3,3) exists in the 5x5 frame on screen but not in the 3x3 mesh now loaded
+    REQUIRE_FALSE(bed_mesh_renderer_handle_touch(m.r, stale.grid_x + 3 * stale.cell_w + 1,
+                                                 stale.grid_y + 3 * stale.cell_h + 1, stale));
+    REQUIRE_FALSE(m.r->touch_valid);
+}
+
+TEST_CASE("Round reference grid stands its walls at the bed edges", "[bed_mesh][bed_grid]") {
+    Renderer m;
+    bed_mesh_renderer_set_bounds(m.r, -125, 125, -125, 125, -100, 100, -100, 100, true);
+    const auto ext = helix::mesh::compute_bed_extent(m.r);
+    REQUIRE(ext.circular);
+    const auto f = helix::mesh::reference_grid_frame(ext);
+    CHECK(f.edge_x_min == -125.0);
+    CHECK(f.edge_x_max == 125.0);
+    CHECK(f.edge_y_min == -125.0);
+    CHECK(f.edge_y_max == 125.0);
+    // Ticks stay on the grid multiples inside the bed.
+    CHECK(f.line_x_first == -100.0);
+    CHECK(f.line_x_last == 100.0);
+}
+
+namespace {
+
+/// A 7x7 mesh probed over [-100,100], on a [-125,125] bed.
+struct DeltaMesh {
+    bed_mesh_renderer_t* r = bed_mesh_renderer_create();
+    float rows[7][7];
+    explicit DeltaMesh(bool circular) {
+        const float* p[7];
+        for (int i = 0; i < 7; i++) {
+            for (int j = 0; j < 7; j++) {
+                rows[i][j] = 0.05f * static_cast<float>(i - j);
+            }
+            p[i] = rows[i];
+        }
+        bed_mesh_renderer_set_mesh_data(r, p, 7, 7);
+        bed_mesh_renderer_set_zero_plane_visible(r, true);
+        bed_mesh_renderer_set_bounds(r, -125, 125, -125, 125, -100, 100, -100, 100, circular);
+    }
+    ~DeltaMesh() {
+        bed_mesh_renderer_destroy(r);
+    }
+    /// Distance from the bed center in printer mm (bed centered on 0,0).
+    double radius_mm(const bed_mesh_vertex_3d_t& v) const {
+        return std::hypot(v.x, v.y) / r->coord_scale;
+    }
+};
+
+} // namespace
+
+TEST_CASE("A round bed's mesh and zero plane stop at their circles", "[bed_mesh][bed_grid]") {
+    DeltaMesh m(true);
+    REQUIRE_FALSE(m.r->quads.empty());
+    double mesh_reach = 0.0, plane_reach = 0.0;
+    helix::test::SampleChecks samples;
+    std::size_t vertices = 0;
+    for (const auto& q : m.r->quads) {
+        const bool surface = q.opacity == LV_OPA_COVER;
+        for (const auto& v : q.vertices) {
+            const double d = m.radius_mm(v);
+            ++vertices;
+            SAMPLE_CHECK(samples, d <= (surface ? 100.0 : 125.0) + 1e-6,
+                         std::string(surface ? "mesh" : "zero plane") + " vertex at " +
+                             std::to_string(d) + " mm");
+            (surface ? mesh_reach : plane_reach) = std::max(surface ? mesh_reach : plane_reach, d);
+        }
+    }
+    samples.done(vertices);
+    // Both reach out to their circle rather than stopping a cell short.
+    CHECK(mesh_reach == Approx(100.0).epsilon(0.01));
+    CHECK(plane_reach == Approx(125.0).epsilon(0.01));
+}
+
+TEST_CASE("A round bed's 2D heatmap leaves the padded corners blank", "[bed_mesh][bed_grid]") {
+    DeltaMesh round(true), square(false);
+    for (auto* r : {round.r, square.r}) {
+        bed_mesh_renderer_set_render_mode(r, BedMeshRenderMode::Force2D);
+    }
+    PixelBuffer rb = render(round.r);
+    PixelBuffer sb = render(square.r);
+    const auto l = helix::mesh::compute_heatmap_layout(7, 7, W, H);
+    REQUIRE(l.valid);
+    const int corner_x = l.grid_x + 2;
+    const int corner_y = l.grid_y + 2;
+    const int mid_x = l.grid_x + l.cells_x * l.cell_w / 2;
+    const int mid_y = l.grid_y + l.cells_y * l.cell_h / 2;
+
+    // The square heatmap draws the corner; the round one does not.
+    REQUIRE_FALSE(is_bg(sb, corner_x, corner_y));
+    CHECK(is_bg(rb, corner_x, corner_y));
+    CHECK_FALSE(is_bg(rb, mid_x, mid_y));
+
+    // No reading for a tap on the blank corner; the center still reads.
+    CHECK(bed_mesh_renderer_handle_touch(square.r, corner_x, corner_y, l));
+    CHECK_FALSE(bed_mesh_renderer_handle_touch(round.r, corner_x, corner_y, l));
+    CHECK(bed_mesh_renderer_handle_touch(round.r, mid_x, mid_y, l));
+}
+#endif

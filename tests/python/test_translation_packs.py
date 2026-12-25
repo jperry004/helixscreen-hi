@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Which translation files get a compact pack, and what packages leave out.
+
+scripts/translation_packs.py is the single definition. The pack writer and the
+ESP32 stager import it; the APK's Gradle copy cannot, so its glob is checked here.
+"""
+
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+
+import translation_packs  # noqa: E402
+
+
+def test_unloaded_files_are_the_catalogue_and_the_identity_pack():
+    assert translation_packs.UNLOADED_TRANSLATION_FILES == (
+        "translations.xml", f"{translation_packs.IDENTITY_LOCALE}.xml")
+
+
+def test_apk_excludes_exactly_the_shared_xml_glob():
+    gradle = (REPO_ROOT / "android" / "app" / "build.gradle").read_text(encoding="utf-8")
+    m = re.search(r"def unshippedTranslationXml = '([^']+)'", gradle)
+    assert m, "unshippedTranslationXml not found in android/app/build.gradle"
+    assert m.group(1) == translation_packs.UNSHIPPED_XML_GLOB
+    assert re.search(r"^\s*exclude unshippedTranslationXml$", gradle, re.M), \
+        "copyAssets no longer applies the exclusion"
+
+
+def test_pack_sources_are_the_per_locale_xml_minus_the_unloaded(tmp_path):
+    for name in ("de.xml", "en-GB.xml", "notes.txt", *translation_packs.UNLOADED_TRANSLATION_FILES):
+        (tmp_path / name).write_text("x", encoding="utf-8")
+    assert sorted(translation_packs.pack_sources(tmp_path)) == ["de", "en-GB"]
+
+
+def test_expected_languages_are_the_locale_files_but_the_identity_one(tmp_path):
+    for name in ("de.yml", "en-GB.yml", f"{translation_packs.IDENTITY_LOCALE}.yml", "GLOSSARY.md"):
+        (tmp_path / name).write_text("x", encoding="utf-8")
+    (tmp_path / "plurals").mkdir()
+    (tmp_path / "plurals" / "ru.yml").write_text("x", encoding="utf-8")
+    assert translation_packs.expected_languages(tmp_path) == ["de", "en-GB"]
+
+
+def _scripts_without_include(tmp_path):
+    """A copy of scripts/ in a tree that has no include/, as a packaging sandbox
+    or a docker stage that copies scripts alone holds."""
+    scripts = tmp_path / "scripts"
+    shutil.copytree(REPO_ROOT / "scripts", scripts, ignore=shutil.ignore_patterns("__pycache__"))
+    return scripts
+
+
+def test_a_missing_header_constant_or_locale_folder_stops_with_an_error(tmp_path):
+    header = tmp_path / "translation_loader.h"
+    header.write_text("// nothing here\n", encoding="utf-8")
+    with pytest.raises(RuntimeError):
+        translation_packs._identity_locale(str(header))
+    with pytest.raises(SystemExit, match="no locale files"):
+        translation_packs.expected_languages(tmp_path)
+
+    # A packaging sandbox or docker stage may hold scripts/ alone. The packers
+    # still import there (release staging needs no identity locale) ...
+    scripts = _scripts_without_include(tmp_path)
+    imports = subprocess.run(
+        [sys.executable, "-I", "-c", "import sys; sys.path.insert(0, sys.argv[1]); "
+         "import translation_packs, compact_translation_pack, esp32_stage_assets", str(scripts)],
+        capture_output=True, text=True)
+    assert imports.returncode == 0, imports.stderr
+    # ... and writing a pack names the header it lacks.
+    (tmp_path / "xml").mkdir()
+    (tmp_path / "xml" / "de.xml").write_text(
+        '<translations languages="de"><translation tag="Cancel" de="Abbrechen"/></translations>',
+        encoding="utf-8")
+    run = subprocess.run(
+        [sys.executable, "-I", str(scripts / "compact_translation_pack.py"), "write",
+         str(tmp_path / "xml")], capture_output=True, text=True)
+    assert run.returncode != 0
+    assert "include/translation_loader.h" in run.stderr and "Traceback" not in run.stderr

@@ -1,0 +1,539 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Camera photos in print history (print_photos.h): who takes them, the
+// record and auxiliary_data the plugin and the screen share, pruning, the
+// camera both pick, and how the history detail card chooses what to show.
+
+#include "ui_history_photos.h"
+#include "ui_nav_manager.h"
+#include "ui_panel_history_list.h"
+
+#include "../lvgl_test_fixture.h"
+#include "../lvgl_ui_test_fixture.h"
+#include "../test_helpers/history_list_panel_test_access.h"
+#include "app_globals.h"
+#include "core/update_queue.h"
+#include "helix_plugin_features.h"
+#include "history_job_events.h"
+#include "moonraker_api_mock.h"
+#include "moonraker_client_mock.h"
+#include "plugin_status_refresh.h"
+#include "print_history_parse.h"
+#include "print_photos.h"
+#include "print_photos_controller.h"
+#include "printer_capabilities_state.h"
+#include "printer_plugin_status_state.h"
+#include "printer_state.h"
+#include "webcam_selection.h"
+
+#include <spdlog/fmt/fmt.h>
+
+#include <algorithm>
+#include <cstdlib>
+#include <string>
+#include <vector>
+
+#include "../catch_amalgamated.hpp"
+#include "hv/json.hpp"
+
+using namespace helix;
+using json = nlohmann::json;
+
+namespace {
+
+constexpr double kT0 = 1700000000.25;
+
+const std::string kJpeg = std::string("\xFF\xD8\xFF\xE0", 4) + std::string(32, '\0');
+
+WebcamInfo cam(const std::string& name, const std::string& service, const std::string& snapshot,
+               const std::string& stream = "/s") {
+    WebcamInfo c;
+    c.name = name;
+    c.service = service;
+    c.snapshot_url = snapshot;
+    c.stream_url = stream;
+    return c;
+}
+
+json record(double start, json photos) {
+    return json{{"version", 1},
+                {"job_id", "00002A"},
+                {"filename", "a.gcode"},
+                {"start_time", start},
+                {"photos", std::move(photos)}};
+}
+
+} // namespace
+
+TEST_CASE("a still of a camera turns the way the camera widget turns it",
+          "[plugin_photos][webcam]") {
+    const json widget = {{"rotation", 180}, {"flip_h", true}};
+    auto shown = cam("main", "mjpegstreamer", "/s.jpg");
+    CHECK(webcam::view_config_for("main", shown, widget) == widget);
+    CHECK(webcam::view_config_for("other", shown, widget) == json::object());
+    CHECK(webcam::view_config_for("main", std::nullopt, widget) == json::object());
+}
+
+TEST_CASE("photo paths carry the job and its start, and stay in the photos dir",
+          "[plugin_photos]") {
+    CHECK(photo_path("00002A", kT0, kPhotoKindEnd) == ".helix_photos/00002A_1700000000_end.jpg");
+    CHECK(photo_file_name("00002A", kT0, kPhotoKindLayer) == "00002A_1700000000_layer2.jpg");
+    CHECK(is_photo_path(".helix_photos/a.jpg"));
+    CHECK_FALSE(is_photo_path(".helix_photos/"));
+    CHECK_FALSE(is_photo_path(".helix_photos/../printer.cfg"));
+    CHECK_FALSE(is_photo_path(".helix_photos/sub/a.jpg"));
+    CHECK_FALSE(is_photo_path("benchy.gcode"));
+    CHECK_FALSE(is_photo_path("x/.helix_photos/a.jpg"));
+}
+
+TEST_CASE("a photo record lists its photos, layer first, nothing outside", "[plugin_photos]") {
+    const json rec = record(kT0, json::array({
+                                     {{"kind", "end"}, {"path", ".helix_photos/e.jpg"}},
+                                     {{"kind", "layer2"}, {"path", ".helix_photos/l.jpg"}},
+                                     {{"kind", "end"}, {"path", "../etc/passwd"}},
+                                     {{"kind", "weird"}, {"path", ".helix_photos/w.jpg"}},
+                                     "junk",
+                                 }));
+    const auto photos = parse_photo_record(rec);
+    REQUIRE(photos.size() == 2);
+    CHECK(photos[0].kind == kPhotoKindLayer);
+    CHECK(photos[1].path == ".helix_photos/e.jpg");
+
+    json other = rec;
+    other["version"] = 2;
+    CHECK(parse_photo_record(other).empty());
+    CHECK(parse_photo_record(json()).empty());
+    CHECK(photo_record_paths(rec) == std::vector<std::string>{".helix_photos/e.jpg",
+                                                              ".helix_photos/l.jpg",
+                                                              ".helix_photos/w.jpg"});
+}
+
+TEST_CASE("the detail view shows the record and the history link together", "[plugin_photos]") {
+    const std::vector<PrintPhoto> linked = {{kPhotoKindLayer, ".helix_photos/l_aux.jpg"}};
+    const std::vector<PrintPhoto> recorded = {{kPhotoKindLayer, ".helix_photos/l_rec.jpg"},
+                                              {kPhotoKindEnd, ".helix_photos/e_rec.jpg"}};
+    const auto both = merge_photo_lists(linked, recorded);
+    REQUIRE(both.size() == 2);
+    CHECK(both[0].path == ".helix_photos/l_rec.jpg");
+    CHECK(both[1].path == ".helix_photos/e_rec.jpg");
+
+    const std::vector<PrintPhoto> end_only = {{kPhotoKindEnd, ".helix_photos/e.jpg"}};
+    const auto from_aux = merge_photo_lists(end_only, {{kPhotoKindLayer, ".helix_photos/l.jpg"}});
+    REQUIRE(from_aux.size() == 2);
+    CHECK(from_aux[0].kind == kPhotoKindLayer);
+    CHECK(from_aux[1].path == ".helix_photos/e.jpg");
+
+    CHECK(same_photos(both, recorded));
+    CHECK_FALSE(same_photos(linked, recorded));
+    CHECK(merge_photo_lists({}, {}).empty());
+}
+
+TEST_CASE("the screen writes the plugin's record shape", "[plugin_photos]") {
+    const json first =
+        photo_record_with(json(), "00002A", "a.gcode", kT0, kPhotoKindEnd, "p/end.jpg", 10, 99);
+    CHECK(first["version"] == 1);
+    CHECK(first["job_id"] == "00002A");
+    CHECK(first["start_time"] == kT0);
+    REQUIRE(first["photos"].size() == 1);
+    CHECK(first["photos"][0] == json{{"kind", "end"},
+                                     {"path", "p/end.jpg"},
+                                     {"size", 10},
+                                     {"taken_at", 99},
+                                     {"source", "app"}});
+
+    const json both =
+        photo_record_with(first, "00002A", "a.gcode", kT0, kPhotoKindLayer, "p/l.jpg", 5, 100);
+    REQUIRE(both["photos"].size() == 2);
+    CHECK(both["photos"][0]["kind"] == "layer2");
+    CHECK(both["photos"][1]["kind"] == "end");
+
+    const json again =
+        photo_record_with(both, "00002A", "a.gcode", kT0, kPhotoKindEnd, "p/end2.jpg", 11, 101);
+    REQUIRE(again["photos"].size() == 2);
+    CHECK(again["photos"][1]["path"] == "p/end2.jpg");
+
+    INFO("a record left by an earlier job under the same id is replaced");
+    const json reused =
+        photo_record_with(both, "00002A", "b.gcode", kT0 + 5000, kPhotoKindEnd, "p/new.jpg", 1, 1);
+    CHECK(reused["filename"] == "b.gcode");
+    REQUIRE(reused["photos"].size() == 1);
+}
+
+TEST_CASE("the oldest jobs' photos go beyond the bound", "[plugin_photos]") {
+    const json records = {
+        {"A", record(30, json::array())},
+        {"B", record(10, json::array())},
+        {"C", record(20, json::array())},
+        {"D", json{{"junk", 1}}},
+    };
+    auto drop = photo_records_to_prune(records, 2);
+    std::sort(drop.begin(), drop.end());
+    CHECK(drop == std::vector<std::string>{"B", "D"});
+    CHECK(photo_records_to_prune(records, 3) == std::vector<std::string>{"D"});
+    CHECK(photo_records_to_prune(json::array(), 1).empty());
+}
+
+TEST_CASE("history's auxiliary_data links the photos", "[plugin_photos]") {
+    const json aux = json::array({
+        {{"provider", "spoolman"}, {"name", "spool_ids"}, {"value", json::array({1})}},
+        {{"provider", "helix_print"}, {"name", "modifications"}, {"value", json::object()}},
+        {{"provider", "helix_print"},
+         {"name", "photos"},
+         {"value", json::array({".helix_photos/2A_1_end.jpg", ".helix_photos/2A_1_layer2.jpg",
+                                "../x_end.jpg", 7})}},
+    });
+    const auto photos = parse_photo_aux(aux);
+    REQUIRE(photos.size() == 2);
+    CHECK(photos[0].kind == kPhotoKindLayer);
+    CHECK(photos[1].kind == kPhotoKindEnd);
+    CHECK(parse_photo_aux(json::object()).empty());
+
+    json job = {{"job_id", "00002A"}, {"filename", "a.gcode"}, {"auxiliary_data", aux}};
+    CHECK(parse_history_job(job).photos.size() == 2);
+    job["auxiliary_data"] = nullptr;
+    CHECK(parse_history_job(job).photos.empty());
+}
+
+TEST_CASE("the plugin and the screen photograph the same camera", "[plugin_photos][webcam]") {
+    CHECK_FALSE(webcam::photo_pick({}).has_value());
+
+    auto webrtc = cam("webrtc", "webrtc-camerastreamer", "/a.jpg");
+    auto main = cam("main", "mjpegstreamer", "/main/?action=snapshot");
+    auto pick = webcam::photo_pick({webrtc, main});
+    REQUIRE(pick);
+    CHECK(pick->name == "main");
+
+    pick = webcam::photo_pick({webrtc});
+    REQUIRE(pick);
+    CHECK(pick->name == "webrtc");
+
+    auto off = cam("off", "mjpegstreamer", "/off.jpg");
+    off.enabled = false;
+    auto down = cam("down", "mjpegstreamer", "/down.jpg");
+    down.unavailable_reason = "service not running";
+    auto page = cam("page", "mjpegstreamer", "/viewer.html");
+    auto screen = cam(kRemoteScreenWebcamName, "mjpegstreamer", "/screen.jpg");
+    CHECK_FALSE(webcam::photo_pick({off, down, page, screen}).has_value());
+}
+
+TEST_CASE("the detail card opens on the end photo", "[plugin_photos]") {
+    using ui::HistoryPhotoView;
+    const std::vector<PrintPhoto> both = {{kPhotoKindLayer, "l"}, {kPhotoKindEnd, "e"}};
+    const std::vector<PrintPhoto> layer = {{kPhotoKindLayer, "l"}};
+    CHECK(ui::default_photo_view(both) == HistoryPhotoView::End);
+    CHECK(ui::default_photo_view(layer) == HistoryPhotoView::Layer);
+    CHECK(ui::default_photo_view({}) == HistoryPhotoView::Preview);
+    CHECK(ui::photo_for_view(both, HistoryPhotoView::Layer)->path == "l");
+    CHECK(ui::photo_for_view(layer, HistoryPhotoView::End) == nullptr);
+    CHECK(ui::photo_for_view(both, HistoryPhotoView::Preview) == nullptr);
+}
+
+namespace {
+
+/// The screen's fallback against the global PrinterState: a local screen
+/// with no plugin and one camera, fetching through a recorder.
+struct PhotosFx : LVGLTestFixture {
+    std::vector<std::string> fetched;
+    std::unique_ptr<PrintPhotosController> controller;
+
+    PhotosFx() {
+        auto& ps = get_printer_state();
+        ps.capabilities_state().set_webcams({cam("main", "mjpegstreamer", "http://cam/snap.jpg")});
+        ps.set_moonraker_is_remote(false);
+        ps.plugin_status_state().set_stored_opt_ins(json::object());
+        ui::UpdateQueue::instance().drain();
+        controller = std::make_unique<PrintPhotosController>(
+            [this](const std::string& url, std::function<void(std::string)> done) {
+                fetched.push_back(url);
+                done("");
+            });
+    }
+    ~PhotosFx() override {
+        controller.reset();
+        auto& ps = get_printer_state();
+        ps.capabilities_state().set_webcam_available(false);
+        ps.clear_moonraker_locality();
+        ps.plugin_status_state().set_stored_opt_ins(json::object());
+        ui::UpdateQueue::instance().drain();
+    }
+};
+
+const PrintPhotosController::Job kJob{"00002A", "a.gcode", kT0};
+
+} // namespace
+
+TEST_CASE_METHOD(PhotosFx, "the screen takes the layer 2 photo once, as the job passes it",
+                 "[plugin_photos]") {
+    controller->on_job_added(kJob);
+    for (int layer : {1, 2, 3, 4, 3, 5}) {
+        controller->on_slicer_layer(layer);
+    }
+    CHECK(fetched == std::vector<std::string>{"http://cam/snap.jpg"});
+}
+
+TEST_CASE_METHOD(PhotosFx, "a job first seen past layer 2 gets no layer photo", "[plugin_photos]") {
+    controller->on_job_added(kJob);
+    controller->on_slicer_layer(40);
+    controller->on_slicer_layer(41);
+    CHECK(fetched.empty());
+
+    INFO("nor does a layer report with no job history added");
+    PrintPhotosController other([this](const std::string& url, std::function<void(std::string)>) {
+        fetched.push_back(url);
+    });
+    other.on_slicer_layer(2);
+    other.on_slicer_layer(3);
+    CHECK(fetched.empty());
+}
+
+namespace {
+
+/// The fallback against a mock Moonraker published as the app's: uploads and
+/// database writes land in the mock, fetches answer a JPEG at once. The UI
+/// fixture initializes the global PrinterState's subjects, so a plugin probe
+/// reaches the observers that subscribe to history.
+struct PhotosApiFx : LVGLUITestFixture {
+    MoonrakerClientMock client{MoonrakerClientMock::PrinterType::VORON_24};
+    std::unique_ptr<MoonrakerAPIMock> api;
+    IMoonrakerAPI* previous_api = nullptr;
+    std::unique_ptr<PrintPhotosController> controller;
+
+    PhotosApiFx() {
+        client.connect("ws://mock/websocket", []() {}, []() {});
+        api = std::make_unique<MoonrakerAPIMock>(client, get_printer_state());
+        previous_api = get_moonraker_api();
+        set_moonraker_api(api.get());
+        auto& ps = get_printer_state();
+        ps.capabilities_state().set_webcams({cam("main", "mjpegstreamer", "http://cam/snap.jpg")});
+        ps.set_moonraker_is_remote(false);
+        ps.plugin_status_state().set_stored_opt_ins(json::object());
+        drain();
+        controller = std::make_unique<PrintPhotosController>(
+            [](const std::string&, std::function<void(std::string)> done) { done(kJpeg); });
+    }
+    ~PhotosApiFx() override {
+        controller.reset();
+        drain();
+        set_moonraker_api(previous_api);
+        auto& ps = get_printer_state();
+        ps.capabilities_state().set_webcam_available(false);
+        ps.clear_moonraker_locality();
+        drain();
+        client.stop_temperature_simulation();
+        client.disconnect();
+    }
+
+    static void drain() {
+        for (int i = 0; i < 20; ++i) {
+            ui::UpdateQueue::instance().drain();
+        }
+    }
+
+    json stored(const std::string& key) {
+        return client.mock_db_get(kPhotosNamespace, key);
+    }
+};
+
+} // namespace
+
+TEST_CASE_METHOD(PhotosApiFx, "the screen uploads a job's photos on the bulk lane and records them",
+                 "[plugin_photos]") {
+    // Two photos landing together both reach the one record.
+    controller->on_job_added(kJob);
+    controller->on_slicer_layer(2);
+    controller->on_slicer_layer(3);
+    controller->on_job_finished(kJob, "completed");
+    drain();
+    const auto& uploads = api->transfers_mock().named_uploads();
+    REQUIRE(uploads.size() == 2);
+    for (const auto& upload : uploads) {
+        CHECK(upload.root == "gcodes");
+        CHECK(upload.content == kJpeg);
+        CHECK(upload.lane == ITransfersAPI::UploadLane::Bulk);
+    }
+    CHECK(uploads[1].path == ".helix_photos/00002A_1700000000_end.jpg");
+    CHECK(uploads[1].filename == "00002A_1700000000_end.jpg");
+
+    const json rec = stored("00002A");
+    const auto photos = parse_photo_record(rec);
+    REQUIRE(photos.size() == 2);
+    CHECK(photos[0].kind == kPhotoKindLayer);
+    CHECK(photos[1].kind == kPhotoKindEnd);
+    CHECK(rec["photos"][0]["source"] == "app");
+    CHECK(rec["start_time"] == kT0);
+}
+
+TEST_CASE_METHOD(PhotosApiFx,
+                 "the screen keeps photos of at most 500 jobs, deleting only its own files",
+                 "[plugin_photos]") {
+    for (size_t i = 0; i < kMaxPhotoJobs; ++i) {
+        const std::string key = fmt::format("{:06X}", 0x100 + i);
+        client.mock_db_set(kPhotosNamespace, key,
+                           record(static_cast<double>(i + 1),
+                                  json::array({{{"kind", "end"},
+                                                {"path", ".helix_photos/" + key + "_end.jpg"}}})));
+    }
+    json newer = record(0.5, json::array({{{"kind", "end"}, {"path", ".helix_photos/v2.jpg"}}}));
+    newer["version"] = 2;
+    client.mock_db_set(kPhotosNamespace, "NEWER", newer);
+    client.mock_db_set(kPhotosNamespace, "JUNK",
+                       json{{"version", 1}, {"photos", json::array({{{"path", "../x.gcode"}}})}});
+
+    controller->on_job_finished(kJob, "completed");
+    drain();
+
+    const auto& deleted = api->files_mock().deleted_files();
+    CHECK(deleted == std::vector<std::string>{"gcodes/.helix_photos/000100_end.jpg"});
+    CHECK(stored("000100").is_null());
+    CHECK(stored("JUNK").is_null());
+    CHECK_FALSE(stored("NEWER").is_null());
+    CHECK_FALSE(stored("000101").is_null());
+    CHECK_FALSE(stored("00002A").is_null());
+}
+
+TEST_CASE_METHOD(PhotosApiFx, "deleting a job here deletes its photos, not a later job's",
+                 "[plugin_photos]") {
+    client.mock_db_set(
+        kPhotosNamespace, "00002A",
+        record(kT0, json::array({{{"kind", "layer2"}, {"path", ".helix_photos/2A_layer2.jpg"}},
+                                 {{"kind", "end"}, {"path", "../printer.cfg"}}})));
+    PrintHistoryJob later;
+    later.job_id = "00002A";
+    later.start_time = kT0 + 5000;
+    ui::HistoryPhotoViewer::delete_photos(later);
+    drain();
+    CHECK(api->files_mock().deleted_files().empty());
+    CHECK_FALSE(stored("00002A").is_null());
+
+    PrintHistoryJob job;
+    job.job_id = "00002A";
+    job.start_time = kT0;
+    ui::HistoryPhotoViewer::delete_photos(job);
+    drain();
+    CHECK(api->files_mock().deleted_files() ==
+          std::vector<std::string>{"gcodes/.helix_photos/2A_layer2.jpg"});
+    CHECK(stored("00002A").is_null());
+}
+
+namespace {
+
+/// The fallback with the plugin installed, its status read through the mock,
+/// and the app's status refresh running.
+struct PhotosStatusFx : PhotosApiFx {
+    std::unique_ptr<PluginStatusRefresh> refresh;
+
+    PhotosStatusFx() {
+        setenv("HELIX_MOCK_HELIX_PLUGIN", "1", 1);
+        unsetenv("HELIX_MOCK_PHOTOS");
+        get_printer_state().set_helix_plugin_installed(true);
+        drain();
+        refresh = std::make_unique<PluginStatusRefresh>();
+        refresh->refresh();
+        drain();
+    }
+    ~PhotosStatusFx() override {
+        refresh.reset();
+        unsetenv("HELIX_MOCK_HELIX_PLUGIN");
+        unsetenv("HELIX_MOCK_PHOTOS");
+        get_printer_state().set_helix_plugin_features({});
+        get_printer_state().set_helix_plugin_installed(false);
+        drain();
+    }
+
+    PluginFeatureState photos_state() {
+        return get_printer_state().plugin_status_state().plugin_feature(kPhotosFeature,
+                                                                        kPhotosMinVersion);
+    }
+
+    void history(const std::string& action) {
+        client.dispatch_method_callback(
+            "notify_history_changed",
+            json{{"method", "notify_history_changed"},
+                 {"params", json::array({{{"action", action},
+                                          {"job",
+                                           {{"job_id", kJob.job_id},
+                                            {"filename", kJob.filename},
+                                            {"start_time", kJob.start_time},
+                                            {"status", "completed"}}}}})}});
+        drain();
+    }
+};
+
+} // namespace
+
+TEST_CASE_METHOD(PhotosStatusFx,
+                 "a plugin that loses the camera after connect hands photos over at the next job",
+                 "[plugin_photos]") {
+    REQUIRE(photos_state() == PluginFeatureState::Ready);
+
+    setenv("HELIX_MOCK_PHOTOS", "unavailable", 1);
+    history("added");
+    CHECK(photos_state() == PluginFeatureState::Absent);
+    history("finished");
+    CHECK(api->transfers_mock().named_uploads().size() == 1);
+}
+
+TEST_CASE_METHOD(PhotosStatusFx,
+                 "a job start that changes nothing in the plugin's status touches nothing",
+                 "[plugin_photos]") {
+    auto seq = [] {
+        return lv_subject_get_int(
+            get_printer_state().plugin_status_state().get_helix_plugin_probe_seq_subject());
+    };
+    const int before = seq();
+    history("added");
+    CHECK(seq() == before);
+    setenv("HELIX_MOCK_PHOTOS", "unavailable", 1);
+    history("added");
+    CHECK(seq() == before + 1);
+}
+
+TEST_CASE_METHOD(PhotosApiFx, "history's detail card offers the job's photos",
+                 "[plugin_photos][history]") {
+    PrintHistoryJob job;
+    job.job_id = "00002A";
+    job.filename = "a.gcode";
+    job.start_time = kT0;
+    job.status = PrintJobStatus::COMPLETED;
+    job.photos = {{kPhotoKindEnd, ".helix_photos/2A_end.jpg"}};
+
+    HistoryListPanel panel;
+    panel.init_subjects();
+    ui::HistoryListPanelTestAccess::show_detail_overlay(panel, test_screen(), job);
+    drain();
+    process_lvgl(10);
+    drain();
+
+    lv_obj_t* tabs = lv_obj_find_by_name(test_screen(), "photo_tabs");
+    lv_obj_t* photo = lv_obj_find_by_name(test_screen(), "photo_layer");
+    REQUIRE(tabs != nullptr);
+    REQUIRE(photo != nullptr);
+    // The card opens on the end photo, with the tabs to go back to the preview.
+    CHECK_FALSE(lv_obj_is_hidden(tabs));
+    CHECK_FALSE(lv_obj_is_hidden(photo));
+
+    NavigationManager::instance().go_back();
+    drain();
+    process_lvgl(10);
+}
+
+TEST_CASE_METHOD(PhotosApiFx, "deleting a job from history deletes its photos",
+                 "[plugin_photos][history]") {
+    client.mock_db_set(
+        kPhotosNamespace, "00002A",
+        record(kT0, json::array({{{"kind", "end"}, {"path", ".helix_photos/2A_end.jpg"}}})));
+    PrintHistoryJob job;
+    job.job_id = "00002A";
+    job.filename = "a.gcode";
+    job.start_time = kT0;
+
+    HistoryListPanel panel;
+    panel.init_subjects();
+    ui::HistoryListPanelTestAccess::select_job(panel, {job}, 0);
+    ui::HistoryListPanelTestAccess::confirm_delete(panel);
+    drain();
+
+    CHECK(api->files_mock().deleted_files() ==
+          std::vector<std::string>{"gcodes/.helix_photos/2A_end.jpg"});
+    CHECK(stored("00002A").is_null());
+}

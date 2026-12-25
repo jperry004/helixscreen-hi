@@ -1,0 +1,664 @@
+// Copyright (C) 2025-2026 356C LLC
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include "../test_helpers/mock_printer.h"
+#include "../test_helpers/printer_state_test_access.h"
+#include "../test_helpers/snapmaker_test_access.h"
+#include "../test_helpers/snapmaker_test_fixtures.h"
+#include "../test_helpers/step_operation_helpers.h"
+#include "../test_helpers/toast_log.h"
+#include "../ui_test_utils.h"
+#include "ams_backend_afc.h"
+#include "ams_backend_mock.h"
+#include "ams_backend_snapmaker.h"
+#include "ams_state.h"
+#include "ams_types.h"
+#include "app_globals.h"
+#include "core/update_queue.h"
+#include "display_numbering.h"
+#include "filament_op_execute.h"
+#include "filament_slot_override.h"
+#include "filament_slot_override_store.h"
+#include "lvgl.h"
+#include "lvgl_ui_test_fixture.h"
+#include "moonraker_api_mock.h"
+#include "post_op_cooldown_manager.h"
+#include "preflight_validator.h"
+#include "printer_print_state.h"
+#include "printer_state.h"
+#include "spoolman_types.h" // SpoolInfo + apply_spool_to_slot (the picker-side writer)
+#include "test_helpers/backend_harness.h"
+#include "test_helpers/registered_backend.h"
+#include "test_helpers/seeded_override.h"
+#include "tool_state.h"
+
+#include <memory>
+#include <optional>
+#include <string>
+#include <unistd.h>
+
+#include "../catch_amalgamated.hpp"
+#include "hv/json.hpp"
+
+using namespace helix::printer;
+using namespace helix;
+using helix::test::json;
+using helix::test::make_feed_status;
+using helix::test::make_filament_detect_status;
+using helix::test::seated_tag_frame;
+using helix::test::SnapmakerFixture;
+using helix::test::SnapmakerLaneRig;
+using helix::test::SnapmakerTmpCacheDir;
+using helix::test::untagged_frame;
+
+// Extruder State Parser Tests
+
+TEST_CASE_METHOD(SnapmakerFixture, "Snapmaker extruder state parsing", "[ams][snapmaker]") {
+    struct Row {
+        const char* name;
+        const char* delta;
+        const char* state;
+        bool park_pin;
+        bool active_pin;
+        std::array<float, 3> offset;
+        std::array<int, 3> counts; // switch, retry, error
+    };
+    for (const Row& row : {
+             Row{"a parked extruder",
+                 R"({"state": "PARKED", "park_pin": true, "active_pin": false,
+                     "extruder_offset": [0.073, -0.037, 0.0],
+                     "switch_count": 86, "retry_count": 2, "error_count": 1})",
+                 "PARKED",
+                 true,
+                 false,
+                 {0.073f, -0.037f, 0.0f},
+                 {86, 2, 1}},
+             Row{"no fields", "{}", "", false, false, {0, 0, 0}, {0, 0, 0}},
+             Row{"a short offset array",
+                 R"({"active_pin": true, "extruder_offset": [1.5]})",
+                 "",
+                 false,
+                 true,
+                 {1.5f, 0, 0},
+                 {0, 0, 0}},
+         }) {
+        INFO(row.name);
+        ExtruderToolState state;
+        state.apply(snapmaker::parse_extruder_delta(json::parse(row.delta)));
+        CHECK(state.state == row.state);
+        CHECK(state.park_pin == row.park_pin);
+        CHECK(state.active_pin == row.active_pin);
+        CHECK_FALSE(state.activating_move);
+        for (size_t i = 0; i < 3; ++i) {
+            CHECK(state.extruder_offset[i] == Catch::Approx(row.offset[i]));
+        }
+        CHECK(state.switch_count == row.counts[0]);
+        CHECK(state.retry_count == row.counts[1]);
+        CHECK(state.error_count == row.counts[2]);
+    }
+}
+
+// Filament slot override integration
+
+TEST_CASE_METHOD(SnapmakerFixture, "Snapmaker clear_slot_override leaves only what the tag states",
+                 "[ams][snapmaker][filament_slot_override][lane_pa][rfid][1625]") {
+    SnapmakerTmpCacheDir tmp("clear_spoolman_link");
+    MockPrinter mock_printer;
+    auto& api = mock_printer.api;
+
+    helix::test::RegisteredWired<AmsBackendSnapmaker> backend_reg(&api);
+    auto& backend = *backend_reg;
+
+    // A filament_detect parse populates the units a clear walks.
+    backend.fire_status(
+        make_filament_detect_status(0, "PLA", 0xFFFF5500u, "Snapmaker", json::array({1, 2, 3, 4})));
+    REQUIRE(SnapmakerTestAccess::seed_live_spoolman_link(backend, 0, 42, 77, 3));
+    REQUIRE(SnapmakerTestAccess::seed_live_pressure_advance(backend, 0, 0.045f));
+    REQUIRE(backend.get_slot_info(0).spoolman_filament_id == 77);
+    REQUIRE(backend.get_slot_info(0).pressure_advance.has_value());
+
+    backend.clear_slot_override(0);
+
+    // The handles and the K go with the spool; the name left standing is the
+    // product line the tag itself states ("Basic").
+    auto info = backend.get_slot_info(0);
+    CHECK(info.spoolman_id == 0);
+    CHECK(info.spoolman_vendor_id == 0);
+    CHECK(info.spoolman_filament_id == 0);
+    CHECK(info.spool_name == "Basic");
+    CHECK_FALSE(info.pressure_advance.has_value());
+    CHECK_FALSE(info.pressure_advance_nozzle_mm.has_value());
+    CHECK(info.pressure_advance_source.empty());
+
+    // Firmware keeps "Basic" beside any vendor, so beside another brand it
+    // names no spool.
+    backend.fire_status(
+        make_filament_detect_status(1, "PLA", 0xFF202020u, "Generic", json::array({5, 6, 7, 8})));
+    CHECK(backend.get_slot_info(1).spool_name.empty());
+    backend.clear_slot_override(1);
+    info = backend.get_slot_info(1);
+    CHECK(info.spool_name.empty());
+    CHECK(info.material == "PLA");
+    CHECK(info.brand == "Generic");
+}
+
+TEST_CASE_METHOD(SnapmakerFixture, "Snapmaker tag reader naming no tag leaves nothing of the old",
+                 "[ams][snapmaker][filament_slot_override][rfid]") {
+    SnapmakerTmpCacheDir tmp("clear_after_untagged_reading");
+    MockPrinter mock_printer;
+    auto& api = mock_printer.api;
+
+    helix::test::RegisteredWired<AmsBackendSnapmaker> backend_reg(&api);
+    auto& backend = *backend_reg;
+
+    // The helper's tag states 190-220 nozzle, 60 bed, 1000 g.
+    backend.fire_status(
+        make_filament_detect_status(1, "PLA", 0xFF202020u, "Snapmaker", json::array({1, 2, 3, 4})));
+    REQUIRE(backend.get_slot_info(1).material == "PLA");
+    REQUIRE(backend.get_slot_info(1).spool_name == "Basic");
+    REQUIRE(backend.get_slot_info(1).nozzle_temp_max == 220);
+    REQUIRE(backend.get_slot_info(1).total_weight_g == 1000.0f);
+
+    // An untagged spool: the firmware's info reads NONE throughout.
+    const json untagged{
+        {"filament_detect",
+         json{{"info", json::array({json{{"MAIN_TYPE", "NONE"}},
+                                    json{{"MAIN_TYPE", "NONE"},
+                                         {"SUB_TYPE", "NONE"},
+                                         {"VENDOR", "NONE"},
+                                         {"MANUFACTURER", "NONE"},
+                                         {"CARD_UID", json::array({0, 0, 0, 0})}},
+                                    json{{"MAIN_TYPE", "NONE"}}, json{{"MAIN_TYPE", "NONE"}}})}}}};
+    backend.fire_status(untagged);
+    CHECK_FALSE(helix::ams::lane_sources(backend_reg.lane(1)).firmware.has_value());
+    const SlotInfo blank;
+    auto info = backend.get_slot_info(1);
+    CHECK(info.nozzle_temp_min == blank.nozzle_temp_min);
+    CHECK(info.nozzle_temp_max == blank.nozzle_temp_max);
+    CHECK(info.bed_temp == blank.bed_temp);
+    CHECK(info.total_weight_g == blank.total_weight_g);
+
+    backend.clear_slot_override(1);
+    info = backend.get_slot_info(1);
+    CHECK(info.material.empty());
+    CHECK(info.brand.empty());
+    CHECK(info.spool_name.empty());
+    CHECK(info.product_name.empty());
+    CHECK(info.color_rgb == kAmsDefaultSlotColor);
+
+    // The same silence on the next frame has nothing left to drop.
+    int events = 0;
+    backend.set_event_callback([&](const std::string& ev, const std::string&) {
+        if (ev == AmsBackend::EVENT_STATE_CHANGED)
+            ++events;
+    });
+    backend.fire_status(untagged);
+    CHECK(events == 0);
+}
+
+TEST_CASE_METHOD(SnapmakerFixture,
+                 "a U1 head with no material set blocks a print that calibrates it",
+                 "[ams][snapmaker][print_task_config][preflight]") {
+    helix::test::RegisteredWired<AmsBackendSnapmaker> backend_reg;
+    auto& backend = *backend_reg;
+
+    backend.fire_status(json{
+        {"print_task_config", json{{"filament_type", json::array({"ASA", "NONE", "PC", "NONE"})},
+                                   {"filament_exist", json::array({true, true, true, false})}}}});
+    helix::ui::UpdateQueue::instance().drain();
+
+    const auto slots = AmsState::instance().collect_available_slots();
+    const auto head1 = std::find_if(slots.begin(), slots.end(),
+                                    [](const AvailableSlot& s) { return s.slot_index == 1; });
+    REQUIRE(head1 != slots.end());
+    REQUIRE_FALSE(head1->is_empty);
+    CHECK(head1->material_required);
+
+    const std::vector<GcodeToolInfo> tools = {{0, 0xFFFFFF, "PLA"}};
+    const std::vector<ToolMapping> mapping = {
+        {0, 1, 0, false, false, ToolMapping::MatchReason::AUTO}};
+    const auto r = PreflightValidator::validate(tools, slots, mapping,
+                                                helix::FirmwareRouting::identity(), false,
+                                                /*material_needed=*/true);
+    REQUIRE(r.checks.size() == 1);
+    CHECK(r.checks[0].severity == ToolCheck::Severity::UnknownMaterial);
+    CHECK(r.has_block());
+
+    // With no option that needs the material, the head prints as it is.
+    CHECK_FALSE(PreflightValidator::validate(tools, slots, mapping,
+                                             helix::FirmwareRouting::identity(), false,
+                                             /*material_needed=*/false)
+                    .has_block());
+}
+
+TEST_CASE_METHOD(SnapmakerFixture,
+                 "Snapmaker an edit or a bound spool stands over a reader naming no tag",
+                 "[ams][snapmaker][filament_slot_override][rfid]") {
+    enum class Stated { Edit, SpoolEqualToTag, SpoolDiffering };
+    for (const Stated stated : {Stated::Edit, Stated::SpoolEqualToTag, Stated::SpoolDiffering}) {
+        CAPTURE(static_cast<int>(stated));
+        SnapmakerTmpCacheDir tmp("stated_over_untagged");
+        MockPrinter mock_printer;
+        helix::test::RegisteredWired<AmsBackendSnapmaker> backend_reg(&mock_printer.api);
+        auto& backend = *backend_reg;
+        backend.fire_status(json{{"print_stats", {{"state", "standby"}}}});
+        // The helper's tag: PLA, Snapmaker, 190-220 nozzle, 60 bed.
+        const json tag = make_filament_detect_status(0, "PLA", 0xFF202020u, "Snapmaker",
+                                                     json::array({1, 2, 3, 4}));
+        backend.fire_status(stated == Stated::Edit ? untagged_frame() : tag);
+
+        SlotInfo edit = backend.get_slot_info(0);
+        SpoolInfo spool;
+        if (stated == Stated::Edit) {
+            // An edit only declares what it changes, so it is made before the
+            // tag states the same values.
+            edit.material = "PLA";
+            edit.brand = "Snapmaker";
+            edit.nozzle_temp_min = 190;
+            edit.nozzle_temp_max = 220;
+            edit.bed_temp = 60;
+            helix::test::edit_slot_as_user(backend, 0, edit);
+            // The firmware takes the edit's type into print_task_config.
+            backend.fire_status(
+                json{{"print_task_config",
+                      {{"filament_type", json::array({"PLA", "NONE", "NONE", "NONE"})}}}});
+            backend.fire_status(tag);
+            // The edit's record write lands, and the read it starts files the record.
+            for (int i = 0; i < 4; ++i) {
+                helix::ui::UpdateQueue::instance().drain();
+            }
+            spool.material = edit.material;
+            spool.vendor = edit.brand;
+            REQUIRE(backend.get_slot_info(0).material == spool.material);
+        } else {
+            spool.id = 42;
+            spool.vendor = stated == Stated::SpoolDiffering ? "Polymaker" : "Snapmaker";
+            spool.material = stated == Stated::SpoolDiffering ? "PETG" : "PLA";
+            spool.filament_name = "Bound";
+            edit.spoolman_id = 42;
+            helix::test::edit_slot_as_user(backend, 0, edit);
+            helix::test::spool_states(backend, 0, spool);
+        }
+
+        backend.fire_status(untagged_frame());
+        const auto info = backend.get_slot_info(0);
+        CHECK(info.material == spool.material);
+        CHECK(info.brand == spool.vendor);
+        if (stated != Stated::Edit) {
+            CHECK(info.spoolman_id == 42);
+        }
+    }
+}
+
+// The mirror at the tail of handle_status rewrites lane_data from what the
+// lane resolves to: a user's edit holds, an undeclared lane follows firmware.
+TEST_CASE_METHOD(SnapmakerFixture,
+                 "Snapmaker a user's edit holds and an undeclared lane follows firmware",
+                 "[ams][snapmaker][filament_slot_override][firmware_writeback][lane][1654]") {
+    { // the next firmware status must not wipe the edit
+        SnapmakerLaneRig rig("edit_survives");
+        auto& backend = *rig.backend_reg;
+
+        SlotInfo edit = backend.get_slot_info(0);
+        edit.brand = "Polymaker";
+        edit.spool_name = "PolyLite PLA Orange";
+        edit.spoolman_id = 42;
+        edit.spoolman_filament_id = 55;
+        edit.material = "PLA";
+        edit.color_rgb = 0xFF5500;
+        // A commit that moves spoolman_id states the binding and nothing
+        // else, so the server says what spool 42 is.
+        helix::test::edit_slot_as_user(backend, 0, edit);
+        REQUIRE(backend.get_slot_info(0).spoolman_filament_id == 55);
+        SpoolInfo spool;
+        spool.id = 42;
+        spool.vendor = "Polymaker";
+        spool.filament_name = "PolyLite PLA Orange";
+        spool.material = "PLA";
+        spool.color_hex = "FF5500";
+        helix::test::spool_states(backend, 0, spool);
+
+        const auto staged = SnapmakerTestAccess::get_override(backend, 0);
+        REQUIRE(staged.has_value());
+        CHECK(staged->brand == "Polymaker");
+        CHECK(staged->spoolman_id == 42);
+        CHECK(!rig.client.mock_db_get("lane_data", "T0").is_null());
+
+        backend.fire_status(make_filament_detect_status(0, "ABS", 0xFF0000FFu, "OtherBrand",
+                                                        json::array({1, 2, 3, 4})));
+        const auto info = backend.get_slot_info(0);
+        CHECK(info.brand == "Polymaker");
+        CHECK(info.spool_name == "PolyLite PLA Orange");
+        CHECK(info.spoolman_id == 42);
+        CHECK(info.spoolman_filament_id == 55);
+        CHECK(info.material == "PLA");
+        CHECK(info.color_rgb == 0xFF5500u);
+    }
+
+    // Undeclared and unlinked: a stale record is overwritten.
+    SnapmakerLaneRig rig("mirror_unlinked_follows");
+    auto& backend = *rig.backend_reg;
+    helix::ams::FilamentSlotOverride remembered;
+    remembered.color_rgb = 0xABCDEF;
+    remembered.color_set = true;
+    remembered.material = "PLA";
+    SnapmakerTestAccess::seed_override(backend, 0, remembered);
+    rig.client.mock_db_set("lane_data", "T0", json{{"color", "#ABCDEF"}, {"material", "PLA"}});
+    REQUIRE_FALSE(helix::ams::lane_sources(rig.backend_reg.lane(0)).spoolman.has_value());
+    REQUIRE_FALSE(helix::ams::lane_sources(rig.backend_reg.lane(0)).pending.has_value());
+
+    backend.fire_status(seated_tag_frame(0xFF112233u, "PETG"));
+    REQUIRE(backend.get_slot_info(0).status == SlotStatus::AVAILABLE);
+
+    const auto stored = SnapmakerTestAccess::get_override(backend, 0);
+    REQUIRE(stored.has_value());
+    CHECK(stored->color_rgb == 0x112233u);
+    CHECK(stored->material == "PETG");
+    CHECK(backend.get_slot_info(0).color_rgb == 0x112233u);
+    CHECK(rig.client.mock_db_get("lane_data", "T0").value("color", std::string()) == "#112233");
+}
+
+// MAIN_TYPE NONE with no CARD_UID is a disabled reader, an untagged spool or an
+// empty channel alike, so it is no reading. A tag whose UID never decoded is
+// judged by material and colour.
+TEST_CASE_METHOD(SnapmakerFixture, "Snapmaker clears a record only for a different tag",
+                 "[ams][snapmaker][filament_slot_override][1710]") {
+    struct Frame {
+        const char* type;
+        uint32_t argb;
+        json uid;
+        const char* baseline; // last_rfid_uid after the frame, nullptr for none
+    };
+    struct Row {
+        const char* name;
+        std::vector<Frame> frames;
+        bool kept;
+    };
+    const json a = json::array({1, 2, 3, 4});
+    const json b = json::array({5, 6, 7, 8});
+    const json none = json::array();
+    const Frame tag_a{"PLA", 0xFFFF5500u, a, "1,2,3,4"};
+    const Frame pla_no_uid{"PLA", 0xFFFF5500u, none, "M|PLA|FF5500"};
+    const Frame silent{"NONE", 0xFFFF5500u, none, "1,2,3,4"};
+    const std::vector<Row> rows{
+        {"the first observation is a baseline", {tag_a}, true},
+        {"the same tag again", {tag_a, tag_a}, true},
+        {"another tag", {tag_a, {"PETG", 0xFF00FF00u, b, "5,6,7,8"}}, false},
+        {"a UID that fails to decode once", {tag_a, pla_no_uid, tag_a}, true},
+        {"NONE after a tag", {tag_a, silent, silent}, true},
+        {"a tag after only NONE", {{"NONE", 0xFFFF5500u, none, nullptr}, tag_a}, true},
+        {"never decoded, another material",
+         {pla_no_uid, {"PETG", 0x00FF00u, none, "M|PETG|00FF00"}},
+         false},
+        {"never decoded, the same reading", {pla_no_uid, pla_no_uid}, true},
+    };
+    for (const Row& row : rows) {
+        INFO(row.name);
+        SnapmakerTmpCacheDir tmp("swap_table");
+        MockPrinter mock_printer;
+        helix::test::RegisteredWired<AmsBackendSnapmaker> backend_reg(&mock_printer.api);
+        auto& backend = *backend_reg;
+        auto store = std::make_unique<helix::ams::FilamentSlotOverrideStore>(
+            &mock_printer.api, "snapmaker", helix::ams::LaneKeyStyle::Tool);
+        SnapmakerTestAccess::inject_override_store(backend, std::move(store));
+        mock_printer.client.mock_db_set("lane_data", "T0",
+                                        json{{"vendor", "Polymaker"}, {"spool_id", 42}});
+        helix::ams::FilamentSlotOverride ovr;
+        ovr.brand = "Polymaker";
+        ovr.spool_name = "PolyLite Orange";
+        ovr.spoolman_id = 42;
+        SnapmakerTestAccess::seed_override(backend, 0, ovr);
+
+        for (const Frame& f : row.frames) {
+            backend.fire_status(make_filament_detect_status(0, f.type, f.argb, "Polymaker", f.uid));
+            const auto baseline = SnapmakerTestAccess::last_rfid_uid(backend, 0);
+            CHECK(baseline == (f.baseline ? std::optional<std::string>{f.baseline} : std::nullopt));
+        }
+
+        CHECK(SnapmakerTestAccess::get_override(backend, 0).has_value() == row.kept);
+        CHECK(mock_printer.client.mock_db_get("lane_data", "T0").is_null() != row.kept);
+        if (!row.kept) {
+            const auto info = backend.get_slot_info(0);
+            CHECK(info.spool_name.empty());
+            CHECK(info.spoolman_id == 0);
+        }
+    }
+}
+
+TEST_CASE_METHOD(SnapmakerFixture,
+                 "Snapmaker restart compares against the fingerprint the record carried",
+                 "[ams][snapmaker][filament_slot_override]") {
+    MockPrinter mock_printer;
+    auto& api = mock_printer.api;
+
+    const json uid_f1 = json::array({1, 2, 3, 4});
+    const json uid_f2 = json::array({5, 6, 7, 8});
+
+    // A record as a session running older code left it: a user override with
+    // no fingerprint. Session 1 boots on it, reads the tag, and the
+    // observation must persist into the record: two backends over one mock
+    // DB stand in for two app lifetimes.
+    helix::ams::FilamentSlotOverride saved;
+    saved.brand = "Polymaker";
+    saved.spoolman_id = 42;
+    saved.material = "PLA";
+    saved.color_rgb = 0xFF5500;
+    saved.color_set = true;
+    mock_printer.client.mock_db_set("lane_data", "T0", helix::ams::to_lane_data_record(0, saved));
+    {
+        helix::test::RegisteredWired<AmsBackendSnapmaker> session1(&api);
+        // The record on the wire loaded as this session's override.
+        REQUIRE(SnapmakerTestAccess::get_override(*session1, 0).has_value());
+        session1->fire_status(
+            make_filament_detect_status(0, "PLA", 0xFFFF5500u, "Polymaker", uid_f1));
+        auto stored = mock_printer.client.mock_db_get("lane_data", "T0");
+        REQUIRE(!stored.is_null());
+        REQUIRE(stored.contains("helix_fingerprint"));
+        CHECK(stored.at("helix_fingerprint") == "1,2,3,4");
+    }
+
+    SECTION("a swap made while the app was down clears the override") {
+        helix::test::RegisteredWired<AmsBackendSnapmaker> session2(&api);
+        // The loaded record's fingerprint is the baseline, so the first frame
+        // after restart is a comparison, not a first observation.
+        REQUIRE(SnapmakerTestAccess::get_override(*session2, 0).has_value());
+        session2->fire_status(
+            make_filament_detect_status(0, "PETG", 0xFF00FF00u, "Generic", uid_f2));
+        CHECK(SnapmakerTestAccess::last_rfid_uid(*session2, 0) == "5,6,7,8");
+        CHECK_FALSE(SnapmakerTestAccess::get_override(*session2, 0).has_value());
+        CHECK(mock_printer.client.mock_db_get("lane_data", "T0").is_null());
+    }
+
+    SECTION("the same spool across a restart keeps the override") {
+        helix::test::RegisteredWired<AmsBackendSnapmaker> session2(&api);
+        session2->fire_status(
+            make_filament_detect_status(0, "PLA", 0xFFFF5500u, "Polymaker", uid_f1));
+        auto ovr = SnapmakerTestAccess::get_override(*session2, 0);
+        REQUIRE(ovr.has_value());
+        CHECK(ovr->brand == "Polymaker");
+        CHECK(!mock_printer.client.mock_db_get("lane_data", "T0").is_null());
+    }
+
+    SECTION("a record without a stored fingerprint stays a first-observation baseline") {
+        // The shape every record written before the field existed has.
+        mock_printer.client.mock_db_set("lane_data", "T0",
+                                        helix::ams::to_lane_data_record(0, saved));
+        helix::test::RegisteredWired<AmsBackendSnapmaker> session2(&api);
+        session2->fire_status(
+            make_filament_detect_status(0, "PETG", 0xFF00FF00u, "Generic", uid_f2));
+        // Baseline, not Changed: the tag differs from the record's data, but
+        // with no stored fingerprint there is nothing to compare against.
+        auto ovr = SnapmakerTestAccess::get_override(*session2, 0);
+        REQUIRE(ovr.has_value());
+        CHECK(ovr->brand == "Polymaker");
+        // The baseline observation itself heals the fingerprint in, so the
+        // NEXT restart compares against this spool.
+        auto stored = mock_printer.client.mock_db_get("lane_data", "T0");
+        REQUIRE(!stored.is_null());
+        REQUIRE(stored.contains("helix_fingerprint"));
+        CHECK(stored.at("helix_fingerprint") == "5,6,7,8");
+    }
+}
+
+// A start opens a new lane record store, which frees the one before it. The
+// tracker's baseline sink runs inline on every Baseline and Unchanged
+// observation and outlives that start, so it must follow the backend's pointer
+// to its store rather than hold the store: the one the last read saw is freed.
+//
+// The record in the window is a meter's: update_slot_weight with persist, the
+// call the consumption tracker makes, stages one whenever it lands. The store
+// the start opened has not read, so the gate refuses that record's own save,
+// and the fingerprint a poll confirms must not slip past the gate through the
+// old store.
+//
+// Break: bind the sink to override_store_.get() instead of override_store_.
+// The sink the first read bound then names the store open_lane_record_store()
+// freed, and the poll in the window writes through it: a heap-use-after-free
+// under ASAN.
+TEST_CASE_METHOD(SnapmakerFixture,
+                 "Snapmaker a restart never leaves the fingerprint sink on the replaced store",
+                 "[ams][snapmaker][store_restart]") {
+    MockPrinter mock_printer;
+    auto& api = mock_printer.api;
+
+    helix::test::RegisteredWired<AmsBackendSnapmaker> harness(&api);
+    auto& backend = *harness;
+    const json uid = json::array({1, 2, 3, 4});
+    const auto poll = [&backend, uid]() {
+        backend.fire_status(make_filament_detect_status(0, "PLA", 0xFFFF5500u, "Polymaker", uid));
+    };
+
+    // The first start reads its store, and that read binds the sink.
+    poll();
+    helix::ui::UpdateQueue::instance().drain_until_empty();
+    REQUIRE(SnapmakerTestAccess::last_rfid_uid(backend, 0) == "1,2,3,4");
+
+    // A restart frees that store and opens another, whose first read is held.
+    mock_printer.client.defer_next("server.database.get_item");
+    SnapmakerTestAccess::call_on_started(backend);
+    REQUIRE_FALSE(backend.lane_records_ready());
+
+    // A meter's flush lands in that window and stages the lane's record.
+    backend.update_slot_weight(0, 300.0f, 1000.0f, /*persist=*/true);
+    REQUIRE(SnapmakerTestAccess::get_override(backend, 0).has_value());
+
+    // The reader states the same tag again.
+    poll();
+    CHECK_FALSE(mock_printer.client.mock_db_get("lane_data", "T0").contains("helix_fingerprint"));
+
+    // The read lands. The same poll now persists, through the new store.
+    mock_printer.client.fire_deferred("server.database.get_item");
+    helix::ui::UpdateQueue::instance().drain_until_empty();
+    REQUIRE(backend.lane_records_ready());
+    backend.update_slot_weight(0, 300.0f, 1000.0f, /*persist=*/true);
+    poll();
+    const auto stored = mock_printer.client.mock_db_get("lane_data", "T0");
+    REQUIRE(stored.contains("helix_fingerprint"));
+    CHECK(stored.at("helix_fingerprint") == "1,2,3,4");
+}
+
+// The insert rule needs a presence edge to fire on; for a channel whose RFID
+// side says nothing (reader disabled, untagged spool) that edge is the feed
+// port's false -> true. The edge holds a pending verdict and the reader's next
+// filament_detect.info entry judges it; a NONE entry is the rule's NoEvidence
+// verdict (#1710).
+TEST_CASE_METHOD(LVGLUITestFixture, "Snapmaker an untagged channel insert offers the notice",
+                 "[ams][snapmaker][1710]") {
+    helix::test::RegisteredWired<AmsBackendSnapmaker> backend_reg;
+    auto& backend = *backend_reg;
+
+    // The stored record the notice asks about: user-entered details on lane 0.
+    helix::ams::FilamentSlotOverride ovr;
+    ovr.material = "PETG";
+    ovr.color_rgb = 0x1188FF;
+    SnapmakerTestAccess::seed_override(backend, 0, ovr);
+    REQUIRE(SnapmakerTestAccess::get_override(backend, 0).has_value());
+
+    std::vector<std::pair<ToastSeverity, std::string>> toasts;
+    helix::ui::set_test_toast_hook([&](ToastSeverity severity, const std::string& msg, uint32_t) {
+        toasts.emplace_back(severity, msg);
+    });
+
+    // The port flag's first reading is the baseline, not an edge.
+    backend.fire_status(make_feed_status(0, "wait_insert", false));
+    helix::ui::UpdateQueue::instance().drain();
+    CHECK(toasts.empty());
+
+    // Filament goes in; the reader's next entry carries no tag behind it: the
+    // record stands and the notice asks.
+    backend.fire_status(make_feed_status(0, "load_finish", true));
+    backend.fire_status(make_filament_detect_status(0, "NONE", 0u, "NONE", json::array()));
+    helix::ui::UpdateQueue::instance().drain();
+    REQUIRE(toasts.size() == 1);
+    CHECK(toasts[0].first == ToastSeverity::INFO);
+    CHECK(SnapmakerTestAccess::get_override(backend, 0).has_value());
+
+    // A channel whose tag was read never asks: the reader's entry after the
+    // edge vouches for the insert, and the UID rule owns the swap verdict.
+    backend.fire_status(make_feed_status(1, "wait_insert", false));
+    backend.fire_status(make_feed_status(1, "load_finish", true));
+    backend.fire_status(
+        make_filament_detect_status(1, "PLA", 0xFFFF5500u, "Polymaker", json::array({1, 2, 3, 4})));
+    helix::ui::UpdateQueue::instance().drain();
+    CHECK(toasts.size() == 1);
+
+    helix::ui::set_test_toast_hook(nullptr);
+}
+
+// prepare_for_resume: classify_pause() decides whether a pause can resume.
+// An inactive virtual_sdcard alone is not terminal; the terminal matchers
+// (dirty bed, defect exception 532 code 1) answer RESUME_REQUIRES_RESTART up
+// front. A recoverable pause whose head reads filament present skips the
+// recovery load; one reading absent needs the API to load it.
+
+TEST_CASE_METHOD(SnapmakerFixture, "Snapmaker prepare_for_resume classifies the pause",
+                 "[ams][snapmaker][resume]") {
+    const auto paused = [](bool sd_active, json exception = nullptr) {
+        json stats = {{"state", "paused"}};
+        if (!exception.is_null())
+            stats["exception"] = exception;
+        return json{{"print_stats", stats}, {"virtual_sdcard", {{"is_active", sd_active}}}};
+    };
+    struct Row {
+        const char* name;
+        json status;
+        int slot;
+        bool present; // slot 0's toolhead sensor
+        AmsResult expected;
+    };
+    const Row rows[] = {
+        {"an inactive sdcard with no matcher is recoverable", paused(false), 0, true,
+         AmsResult::SUCCESS},
+        // The message avoids "dirty bed" so only the id+code matcher can match.
+        {"defect 532 code 1 is terminal",
+         paused(false, {{"id", 532}, {"code", 1}, {"message", "unlabeled defect"}}), 0, true,
+         AmsResult::RESUME_REQUIRES_RESTART},
+        // The firmware pauses, not cancels, for every defect_detection code.
+        {"defect 532 code 2 (noodle) is recoverable",
+         paused(false, {{"id", 532}, {"code", 2}, {"message", "detected noodle"}}), 0, true,
+         AmsResult::SUCCESS},
+        {"an active sdcard with no active tool", paused(true), -1, true, AmsResult::SUCCESS},
+        // A null API proves the present head never reaches the gcode chain.
+        {"filament present skips the recovery load", paused(true), 0, true, AmsResult::SUCCESS},
+        {"filament absent with no API is not connected", paused(true), 0, false,
+         AmsResult::NOT_CONNECTED},
+    };
+    lv_init_safe();
+    for (const auto& row : rows) {
+        INFO(row.name);
+        PrinterState& ps = get_printer_state();
+        ps.init_subjects(false);
+        ps.update_from_status(row.status);
+        if (row.status["print_stats"].contains("exception"))
+            REQUIRE(ps.print_state().get_print_exception_id() == 532);
+
+        helix::test::RegisteredBackend<AmsBackendSnapmaker> backend_reg(nullptr, nullptr);
+        AmsBackendSnapmaker& backend = *backend_reg;
+        SnapmakerTestAccess::set_sensor_present(backend, 0, row.present);
+
+        std::optional<AmsError> captured;
+        backend.prepare_for_resume(row.slot, [&](const AmsError& err) { captured = err; });
+        REQUIRE(captured.has_value());
+        CHECK(captured->result == row.expected);
+    }
+}

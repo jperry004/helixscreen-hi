@@ -1,0 +1,754 @@
+// Copyright (C) 2025-2026 356C LLC
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+/**
+ * @file test_spoolman_manager.cpp
+ * @brief Unit tests for SpoolmanManager singleton
+ *
+ * Tests refcount-based polling, circuit breaker state, and spoolman
+ * availability gating. Does not require a real MoonrakerAPI — exercises
+ * the internal state machine via the SpoolmanManagerTestAccess friend class.
+ */
+
+#include "ui_nav_manager.h"
+#include "ui_notification_history.h"
+#include "ui_spoolman_overlay.h"
+
+#include "../lvgl_test_fixture.h"
+#include "../lvgl_ui_test_fixture.h"
+#include "../test_helpers/ams_state_test_access.h"
+#include "../test_helpers/backend_user_edit.h"
+#include "../test_helpers/log_capture.h"
+#include "../test_helpers/registered_backend.h"
+#include "../test_helpers/seeded_override.h"
+#include "../test_helpers/toast_log.h"
+#include "../test_helpers/update_queue_test_access.h"
+#include "../ui_test_utils.h"
+#include "ams_backend_mock.h"
+#include "ams_backend_toolchanger.h"
+#include "ams_state.h"
+#include "app_globals.h"
+#include "core/update_queue.h"
+#include "filament_slot_override_store.h"
+#include "lane_source_store.h"
+#include "lane_translation.h"
+#include "moonraker_api_mock.h"
+#include "moonraker_client_mock.h"
+#include "moonraker_client_mock_spoolman.h"
+#include "printer_capabilities_state.h"
+#include "printer_state.h"
+#include "spoolman_manager.h"
+#include "theme_manager.h"
+#include "tool_state.h"
+
+#include <algorithm>
+#include <string>
+#include <unistd.h>
+
+#include "../catch_amalgamated.hpp"
+
+// TestAccess — friend class for private member inspection (L065: no test
+// methods on the class itself)
+
+class SpoolmanManagerTestAccess {
+  public:
+    static int poll_refcount(SpoolmanManager& m) {
+        return m.poll_refcount_;
+    }
+    /// nullptr until something both wants polling and can be served.
+    static lv_timer_t* poll_timer(SpoolmanManager& m) {
+        return m.poll_timer_;
+    }
+    /// Bind the availability observer for this test; init_subjects() is
+    /// idempotent, so a prior call would otherwise leave it unbound here.
+    static void rewire_subjects(SpoolmanManager& m) {
+        {
+            std::lock_guard<std::recursive_mutex> lock(m.mutex_);
+            m.print_state_observer_.reset();
+            m.spoolman_availability_observer_.reset();
+            m.initialized_ = false;
+        }
+        m.init_subjects();
+    }
+    static bool cb_open(SpoolmanManager& m) {
+        return m.cb_open_;
+    }
+    static int consecutive_failures(SpoolmanManager& m) {
+        return m.consecutive_failures_;
+    }
+
+    static void reset(SpoolmanManager& m) {
+        // Delete any active timer to avoid leaks between tests
+        if (m.poll_timer_ && lv_is_initialized()) {
+            lv_timer_delete(m.poll_timer_);
+            m.poll_timer_ = nullptr;
+        }
+        m.poll_refcount_ = 0;
+        m.last_refresh_ms_ = 0;
+        m.consecutive_failures_ = 0;
+        m.cb_tripped_at_ms_ = 0;
+        m.cb_open_ = false;
+        m.unavailable_notified_ = false;
+        m.healthy_since_set_ = false;
+        m.api_ = nullptr;
+    }
+
+    static void set_consecutive_failures(SpoolmanManager& m, int count) {
+        m.consecutive_failures_ = count;
+    }
+
+    /// refresh_spoolman_weights() debounces itself; a case that fetches twice
+    /// has to step past it.
+    static void clear_debounce(SpoolmanManager& m) {
+        std::lock_guard<std::recursive_mutex> lock(m.mutex_);
+        m.last_refresh_ms_ = 0;
+    }
+
+    /// An id another case left unresolvable is never fetched, and a shutdown
+    /// flag another file's teardown latched no-ops every queued answer.
+    static void reset_identity(SpoolmanManager& m) {
+        SpoolmanManager::s_shutdown_flag.store(false, std::memory_order_release);
+        std::lock_guard<std::recursive_mutex> lock(m.mutex_);
+        m.identity_cache_.clear();
+        m.identity_unresolvable_.clear();
+    }
+};
+
+using TA = SpoolmanManagerTestAccess;
+
+// Fixture — reset singleton state between tests (L053)
+
+struct SpoolmanFixture : public LVGLTestFixture {
+    static bool queue_initialized;
+
+    SpoolmanFixture() {
+        if (!queue_initialized) {
+            helix::ui::update_queue_init();
+            queue_initialized = true;
+        }
+        TA::reset(SpoolmanManager::instance());
+        get_printer_state().init_subjects(false);
+    }
+
+    ~SpoolmanFixture() {
+        TA::reset(SpoolmanManager::instance());
+    }
+
+    /// Set spoolman availability and drain the update queue so the subject
+    /// value is visible synchronously (set_spoolman_available uses queue_update).
+    void set_spoolman_available(bool available) {
+        get_printer_state().capabilities_state().set_spoolman_available(available);
+        helix::ui::UpdateQueue::instance().drain_until_empty();
+    }
+};
+
+bool SpoolmanFixture::queue_initialized = false;
+
+TEST_CASE_METHOD(SpoolmanFixture,
+                 "SpoolmanManager: start_polling defers until spoolman is available",
+                 "[spoolman]") {
+    // At boot the want comes first: panels activate inside init_ui() while
+    // set_spoolman_available() is still in the UpdateQueue.
+    auto& mgr = SpoolmanManager::instance();
+    TA::rewire_subjects(mgr);
+    set_spoolman_available(false);
+    auto expect = [&](int refs, bool polling) {
+        CHECK(TA::poll_refcount(mgr) == refs);
+        CHECK((TA::poll_timer(mgr) != nullptr) == polling);
+    };
+
+    mgr.stop_spoolman_polling(); // nothing started: clamps at zero
+    expect(0, false);
+    mgr.start_spoolman_polling();
+    expect(1, false);
+    set_spoolman_available(true); // arms the deferred request on its own
+    expect(1, true);
+    mgr.start_spoolman_polling();
+    expect(2, true);
+    set_spoolman_available(false); // the wish survives the timer
+    expect(2, false);
+    set_spoolman_available(true);
+    expect(2, true);
+    mgr.stop_spoolman_polling();
+    mgr.stop_spoolman_polling();
+    CHECK(TA::poll_refcount(mgr) == 0);
+    mgr.start_spoolman_polling(); // already available: polls at once
+    expect(1, true);
+}
+
+// SpoolmanOverlay poll-reference discipline (#1159)
+//
+// The overlay applies the persisted sync_enabled setting on every open, and the
+// apply took an unmatched poll reference each time — refcount climbed forever and
+// the poll timer could never be deleted. These tests pin the ownership contract:
+// at most one reference per overlay instance, given back on dismissal.
+//
+// apply_sync() itself is a lambda inside the async load_from_database() chain, so
+// the tests drive set_poll_ref() — the single helper that lambda now calls — plus
+// the real public on_deactivate().
+
+class SpoolmanOverlayTestAccess {
+  public:
+    /// Stand-in for load_from_database()'s apply_sync(enabled)
+    static void apply_sync(helix::ui::SpoolmanOverlay& o, bool enabled) {
+        o.set_poll_ref(enabled);
+    }
+    static bool holds_poll_ref(const helix::ui::SpoolmanOverlay& o) {
+        return o.holds_poll_ref_;
+    }
+};
+
+using OverlayTA = SpoolmanOverlayTestAccess;
+
+TEST_CASE_METHOD(LVGLUITestFixture, "SpoolmanOverlay: Change shows setup until Cancel or Back",
+                 "[spoolman][overlay][setup]") {
+    // The XML callbacks reach the process-wide overlay, so the test drives it.
+    auto& overlay = helix::ui::get_spoolman_overlay();
+    overlay.init_subjects();
+    overlay.register_callbacks();
+    get_printer_state().capabilities_state().set_spoolman_available(true);
+    auto open = [&] {
+        REQUIRE(overlay.show(lv_screen_active()));
+        helix::ui::UpdateQueue::instance().drain_until_empty();
+    };
+    auto find = [&](const char* name) {
+        lv_obj_t* obj = lv_obj_find_by_name(overlay.get_root(), name);
+        REQUIRE(obj != nullptr);
+        return obj;
+    };
+    auto hidden = [&](const char* name) { return lv_obj_is_hidden(find(name)); };
+    auto click = [&](const char* name) {
+        lv_obj_send_event(find(name), LV_EVENT_CLICKED, nullptr);
+    };
+    auto status = [&] { return std::string(lv_label_get_text(find("setup_status_text"))); };
+    open();
+
+    CHECK(hidden("setup_card"));
+    CHECK_FALSE(hidden("status_card"));
+
+    click("change_btn");
+    CHECK_FALSE(hidden("setup_card"));
+    CHECK(hidden("status_card"));
+
+    // Connect with no address: the status line reports it in red.
+    click("connect_btn");
+    CHECK_FALSE(status().empty());
+    CHECK(lv_color_eq(lv_obj_get_style_text_color(find("setup_status_text"), LV_PART_MAIN),
+                      theme_manager_get_color("danger")));
+
+    click("cancel_setup_btn");
+    CHECK(hidden("setup_card"));
+    CHECK_FALSE(hidden("status_card"));
+    CHECK(status().empty());
+
+    // Leaving a Change by Back: the next open starts on the configured state.
+    click("change_btn");
+    click("connect_btn");
+    REQUIRE_FALSE(status().empty());
+    NavigationManager::instance().go_back();
+    helix::ui::UpdateQueue::instance().drain_until_empty();
+    open();
+    CHECK(hidden("setup_card"));
+    CHECK_FALSE(hidden("status_card"));
+    CHECK(status().empty());
+    NavigationManager::instance().go_back();
+    helix::ui::UpdateQueue::instance().drain_until_empty();
+}
+
+TEST_CASE_METHOD(SpoolmanFixture, "SpoolmanOverlay: holds at most one poll reference of its own",
+                 "[spoolman][overlay]") {
+    auto& mgr = SpoolmanManager::instance();
+    set_spoolman_available(true);
+    mgr.start_spoolman_polling(); // a panel's reference
+    helix::ui::SpoolmanOverlay overlay;
+
+    // Sync off: it takes nothing, and dismissing gives nothing back.
+    OverlayTA::apply_sync(overlay, false);
+    overlay.on_deactivate(DeactivateReason::NavigateAway);
+    overlay.on_deactivate(DeactivateReason::NavigateAway);
+    REQUIRE(TA::poll_refcount(mgr) == 1);
+
+    for (int open = 0; open < 2; open++) {
+        CAPTURE(open);
+        // load_from_database()'s key fallbacks can apply the value twice per open.
+        OverlayTA::apply_sync(overlay, true);
+        OverlayTA::apply_sync(overlay, true);
+        CHECK(TA::poll_refcount(mgr) == 2);
+        CHECK(OverlayTA::holds_poll_ref(overlay));
+        overlay.on_deactivate(DeactivateReason::NavigateAway);
+        CHECK(TA::poll_refcount(mgr) == 1);
+        CHECK_FALSE(OverlayTA::holds_poll_ref(overlay));
+    }
+
+    // Toggled off while open, then dismissed.
+    OverlayTA::apply_sync(overlay, true);
+    OverlayTA::apply_sync(overlay, false);
+    CHECK(TA::poll_refcount(mgr) == 1);
+    overlay.on_deactivate(DeactivateReason::NavigateAway);
+    CHECK(TA::poll_refcount(mgr) == 1);
+}
+
+// The lane's Spoolman record follows every fetch (prestonbrown/helixscreen#1653)
+
+using helix::AmsBackend;
+using helix::AmsBackendMock;
+using helix::AmsState;
+using helix::SlotInfo;
+
+namespace {
+
+/// A backend that records every slot it is asked to repaint.
+class RepaintRecordingBackend : public AmsBackendMock {
+  public:
+    using AmsBackendMock::AmsBackendMock;
+
+    void repaint_slot_from_lane(int slot_index) override {
+        repainted.push_back(slot_index);
+        AmsBackendMock::repaint_slot_from_lane(slot_index);
+    }
+
+    [[nodiscard]] long repaints_of(int slot_index) const {
+        return std::count(repainted.begin(), repainted.end(), slot_index);
+    }
+
+    std::vector<int> repainted;
+};
+
+/// A colour no backend paints, written into a slot's colour subject so that
+/// only a resync can take it back out.
+constexpr int kUnsyncedColor = 0x123456;
+
+} // namespace
+
+/// A mock Moonraker behind the manager, and an identity cache no earlier case
+/// has touched.
+struct SpoolmanLaneFixture : SpoolmanFixture {
+    MoonrakerClientMock client;
+    MoonrakerAPIMock api;
+
+    SpoolmanLaneFixture() : api(client, get_printer_state()) {
+        // Lane records and the external spool binding are process-wide; a case
+        // that starts with the previous case's filings reads a filing that
+        // reports "unchanged" and skips the work under test.
+        helix::ams::reset_lane_sources();
+        AmsState::instance().init_subjects(true);
+        TA::reset_identity(SpoolmanManager::instance());
+        set_spoolman_available(true);
+        SpoolmanManager::instance().set_api(&api);
+        // The bypass record lives in the mock's database.
+        AmsState::instance().set_moonraker_api(&api);
+    }
+
+    ~SpoolmanLaneFixture() {
+        SpoolmanManager::instance().set_api(nullptr);
+        drain();
+        AmsState::instance().set_moonraker_api(nullptr);
+        TA::reset_identity(SpoolmanManager::instance());
+    }
+
+    /// What the server holds for spool @p id. A case states every field it
+    /// asserts on here rather than resting on the mock's seed inventory.
+    SpoolInfo& server_spool(int id) {
+        auto& spools = client.spoolman_mock().get_mock_spools();
+        auto it = std::find_if(spools.begin(), spools.end(),
+                               [id](const SpoolInfo& s) { return s.id == id; });
+        REQUIRE(it != spools.end());
+        return *it;
+    }
+
+    void remove_server_spool(int id) {
+        auto& spools = client.spoolman_mock().get_mock_spools();
+        spools.erase(std::remove_if(spools.begin(), spools.end(),
+                                    [id](const SpoolInfo& s) { return s.id == id; }),
+                     spools.end());
+    }
+
+    /// Fetch every linked slot. The mock answers inside the call, and the
+    /// answer reaches a lane only when the update queue drains.
+    static void fetch() {
+        TA::clear_debounce(SpoolmanManager::instance());
+        SpoolmanManager::instance().refresh_spoolman_weights();
+    }
+
+    static void drain() {
+        helix::ui::UpdateQueue::instance().drain_until_empty();
+    }
+
+    static void poll() {
+        fetch();
+        drain();
+    }
+
+    static void link(AmsBackend& backend, int slot, int spool_id) {
+        SlotInfo info = backend.get_slot_info(slot);
+        info.spoolman_id = spool_id;
+        REQUIRE(helix::test::apply_edit(backend, slot, info).success());
+        // The link a lane resolves comes from what Moonraker holds: file it
+        // as the lane's record, the way a stored link reads back.
+        helix::ams::Observation record(helix::ams::ObservationSource::Record);
+        if (spool_id > 0) {
+            record.spoolman_id = spool_id;
+        }
+        helix::ams::ingest(backend.lane_id(slot), record);
+    }
+};
+
+namespace {
+
+void state_polymaker_pla(SpoolInfo& spool) {
+    spool.vendor = "Polymaker";
+    spool.vendor_id = 7;
+    spool.material = "PLA";
+    spool.filament_name = "PolyTerra Charcoal";
+    spool.color_hex = "1A1A2E";
+    spool.initial_weight_g = 1000.0;
+    spool.remaining_weight_g = 850.0;
+}
+
+} // namespace
+
+TEST_CASE_METHOD(SpoolmanLaneFixture,
+                 "SpoolmanManager: the failure that opens the breaker warns once, from the queue",
+                 "[spoolman][toast]") {
+    helix::test::RegisteredBackend<AmsBackendMock> backend(2);
+    link(*backend, 0, 1);
+    link(*backend, 1, 0); // one fetch per poll, so one injected failure fails the poll
+    lv_xml_register_subject(
+        nullptr, "printer_has_spoolman",
+        get_printer_state().capabilities_state().subject(helix::Capability::HasSpoolman));
+    auto& mgr = SpoolmanManager::instance();
+    TA::set_consecutive_failures(mgr, 2); // one short of the breaker
+    helix::test::ToastLog toasts;
+
+    client.fail_next("server.spoolman.proxy");
+    fetch();
+    CHECK(toasts.shown.empty());
+    drain();
+
+    CHECK(TA::cb_open(mgr));
+    const char* const kWarning = "Spoolman unavailable — filament weights may be stale";
+    toasts.expect_one(ToastSeverity::WARNING, kWarning, 6000);
+    auto history = NotificationHistory::instance().get_all();
+    REQUIRE_FALSE(history.empty());
+    CHECK(std::string(history.front().message) == kWarning); // newest first
+
+    // Three failed polls in a row, each past the breaker's backoff.
+    auto outage = [&] {
+        for (int i = 0; i < 3; ++i) {
+            lv_tick_inc(30000);
+            client.fail_next("server.spoolman.proxy");
+            poll();
+        }
+        REQUIRE(TA::cb_open(mgr));
+    };
+
+    SECTION("a server that drops out again soon after recovering does not warn again") {
+        lv_tick_inc(30000);
+        poll();
+        REQUIRE(TA::consecutive_failures(mgr) == 0);
+        outage();
+        CHECK(toasts.shown.size() == 1);
+    }
+
+    SECTION("an outage after ten minutes of answers warns again") {
+        lv_tick_inc(30000);
+        poll();
+        lv_tick_inc(10 * 60 * 1000);
+        poll();
+        outage();
+        CHECK(toasts.shown.size() == 2);
+    }
+}
+
+TEST_CASE_METHOD(SpoolmanLaneFixture,
+                 "SpoolmanManager refetches one spool while polling is debounced",
+                 "[spoolman][lane][1653]") {
+    // The debounce paces the whole-inventory poll. A deliberate read of one
+    // spool answers a question the user just asked, so it steps past it.
+    helix::test::RegisteredBackend<AmsBackendMock> backend(2);
+    link(*backend, 0, 1);
+    state_polymaker_pla(server_spool(1));
+
+    // The debounce clock is the LVGL tick, and a zero tick reads as "never
+    // refreshed". Move it off zero so the poll below arms the debounce the
+    // targeted read has to step past.
+    lv_tick_inc(1000);
+
+    poll();
+    REQUIRE(helix::ams::lane_sources(backend.lane(0)).spoolman.has_value());
+    REQUIRE(helix::ams::lane_sources(backend.lane(0)).spoolman->material == "PLA");
+
+    server_spool(1).material = "PETG";
+
+    // The poll that just ran is holding the debounce down, so a whole-inventory
+    // refresh at this moment reaches no slot. Without this the case would pass
+    // on a refetch the debounce had swallowed.
+    SpoolmanManager::instance().refresh_spoolman_weights();
+    drain();
+    REQUIRE(helix::ams::lane_sources(backend.lane(0)).spoolman->material == "PLA");
+
+    SpoolmanManager::refresh_spool(1);
+    drain();
+
+    CHECK(helix::ams::lane_sources(backend.lane(0)).spoolman->material == "PETG");
+}
+
+TEST_CASE_METHOD(
+    SpoolmanLaneFixture,
+    "SpoolmanManager: a slot re-bound while its fetch was in flight takes nothing from it",
+    "[spoolman][lane][1653]") {
+    helix::test::RegisteredBackend<AmsBackendMock> backend(2);
+    link(*backend, 0, 1);
+    link(*backend, 1, 2);
+    state_polymaker_pla(server_spool(1));
+    state_polymaker_pla(server_spool(2));
+
+    // The mock answers inside the fetch and the answer waits in the update
+    // queue, which is the window a real round trip leaves open.
+    fetch();
+    link(*backend, 0, 3);
+    drain();
+
+    // Both answers ran: slot 1's was filed, and slot 0's reached the identity
+    // cache, which it fills ahead of the binding check.
+    REQUIRE(helix::ams::lane_sources(backend.lane(1)).spoolman.has_value());
+    REQUIRE(SpoolmanManager::find_identity(1).has_value());
+    CHECK_FALSE(helix::ams::lane_sources(backend.lane(0)).spoolman.has_value());
+}
+
+TEST_CASE_METHOD(SpoolmanLaneFixture,
+                 "SpoolmanManager: a linked external spool follows Spoolman on the bypass lane",
+                 "[spoolman][lane][1632]") {
+    // No AMS backend: the external spool is the only lane this poll touches.
+    SlotInfo ext;
+    ext.spoolman_id = 1;
+    ext.material = "PLA";
+    ext.remaining_weight_g = 400.0F; // the meter's count, in the raw store
+    ext.total_weight_g = 1000.0F;
+    helix::AmsStateTestAccess::seed_external_spool(ext);
+    state_polymaker_pla(server_spool(1));
+    const auto shown = [] { return AmsState::instance().get_external_spool_info().value(); };
+
+    lv_tick_inc(1000);
+    poll();
+    CHECK(helix::ams::lane_sources(helix::ams::kBypassLaneId).spoolman.has_value());
+    CHECK(shown().remaining_weight_g == 850.0F);
+    CHECK(shown().total_weight_g == 1000.0F);
+    // The bypass record is what a restart reads before any poll answers.
+    auto raw = AmsState::instance().raw_external_spool_info();
+    REQUIRE(raw.has_value());
+    CHECK(raw->brand == "Polymaker");
+    CHECK(raw->material == "PLA");
+
+    // The meter goes on counting in the raw store; the display does not flip.
+    SlotInfo metered_raw = shown();
+    metered_raw.remaining_weight_g = 390.0F;
+    helix::AmsStateTestAccess::seed_external_spool(metered_raw);
+    lv_tick_inc(1000);
+    poll();
+    CHECK(shown().remaining_weight_g == 850.0F);
+
+    // The poll that just ran holds the debounce down, so only the targeted read
+    // can carry the server's new number to the lane.
+    server_spool(1).remaining_weight_g = 90.0;
+    SpoolmanManager::instance().refresh_spoolman_weights();
+    drain();
+    CHECK(shown().remaining_weight_g == 850.0F);
+    SpoolmanManager::refresh_spool(1);
+    drain();
+    CHECK(shown().remaining_weight_g == 90.0F);
+
+    remove_server_spool(1);
+    poll();
+    CHECK_FALSE(helix::ams::lane_sources(helix::ams::kBypassLaneId).spoolman.has_value());
+    // The brand is in the bypass record, so it stays; the weight falls back to
+    // the record's own.
+    CHECK(shown().remaining_weight_g == 390.0F);
+    CHECK(shown().brand == "Polymaker");
+}
+
+TEST_CASE_METHOD(SpoolmanLaneFixture,
+                 "SpoolmanManager: a denial in flight does not touch a newer binding",
+                 "[spoolman][lane][1632]") {
+    SlotInfo ext;
+    ext.spoolman_id = 1;
+    ext.material = "PLA";
+    ext.remaining_weight_g = 400.0F;
+    ext.total_weight_g = 1000.0F;
+    helix::AmsStateTestAccess::seed_external_spool(ext);
+    state_polymaker_pla(server_spool(1));
+
+    poll();
+    REQUIRE(helix::ams::lane_sources(helix::ams::kBypassLaneId).spoolman.has_value());
+
+    remove_server_spool(1);
+    fetch(); // the mock answers inside the call; the denial is queued, not run
+
+    // Another client rebinds the bypass to spool 2 and its own fetch files
+    // before the denial drains.
+    SlotInfo ext2;
+    ext2.spoolman_id = 2;
+    ext2.material = "ABS";
+    ext2.remaining_weight_g = 600.0F;
+    ext2.total_weight_g = 750.0F;
+    helix::AmsStateTestAccess::seed_external_spool(ext2);
+    SpoolInfo& s2 = server_spool(2);
+    s2.vendor = "Prusa";
+    s2.material = "ABS";
+    s2.initial_weight_g = 750.0;
+    s2.remaining_weight_g = 600.0;
+    REQUIRE(SpoolmanManager::file_spool_on_lane(helix::ams::kBypassLaneId, s2));
+
+    drain(); // the denial for spool 1 runs now
+
+    auto sources = helix::ams::lane_sources(helix::ams::kBypassLaneId);
+    REQUIRE(sources.spoolman.has_value());
+    CHECK(sources.spoolman->spoolman_id == 2);
+    REQUIRE(sources.record.has_value());
+    CHECK(sources.record->spoolman_id == 2);
+    auto shown = AmsState::instance().get_external_spool_info();
+    REQUIRE(shown.has_value());
+    CHECK(shown->spoolman_id == 2);
+    CHECK(shown->remaining_weight_g == 600.0F);
+}
+
+TEST_CASE_METHOD(SpoolmanLaneFixture,
+                 "SpoolmanManager: a fetch that changes nothing on the lane neither repaints nor "
+                 "resyncs the slot",
+                 "[spoolman][lane][1653]") {
+    // Either the same record again, or a denial on a lane holding none.
+    const bool denied = GENERATE(false, true);
+    CAPTURE(denied);
+    helix::test::RegisteredBackend<RepaintRecordingBackend> backend(2);
+    link(*backend, 0, 1);
+    if (!denied) {
+        state_polymaker_pla(server_spool(1));
+        poll();
+    } else {
+        remove_server_spool(1);
+    }
+    REQUIRE(helix::ams::lane_sources(backend.lane(0)).spoolman.has_value() == !denied);
+    const long repaints = backend->repaints_of(0);
+    REQUIRE(repaints == (denied ? 0 : 1));
+
+    drain();
+    lv_subject_t* shown = AmsState::instance().get_slot_color_subject(0);
+    REQUIRE(shown != nullptr);
+    lv_subject_set_int(shown, kUnsyncedColor);
+    // Only an answer clears the failure count.
+    TA::set_consecutive_failures(SpoolmanManager::instance(), 1);
+
+    poll();
+
+    // The second fetch was answered, and reached a slot still bound to the spool.
+    if (denied)
+        REQUIRE(SpoolmanManager::is_identity_unresolvable(1));
+    else
+        REQUIRE(TA::consecutive_failures(SpoolmanManager::instance()) == 0);
+    REQUIRE(backend->get_slot_info(0).spoolman_id == 1);
+    CHECK(backend->repaints_of(0) == repaints);
+    CHECK(lv_subject_get_int(shown) == kUnsyncedColor);
+}
+
+TEST_CASE_METHOD(SpoolmanLaneFixture,
+                 "SpoolmanManager: a weight the poll files on a tool changer reaches the slot's "
+                 "subjects in the same pass",
+                 "[spoolman][toolchanger][slot_refresh]") {
+    helix::test::RegisteredBackend<helix::AmsBackendToolChanger> backend(nullptr, nullptr);
+    backend->set_discovered_tools({"T0", "T1"});
+    AmsState& ams = AmsState::instance();
+    link(*backend, 0, 1);
+    state_polymaker_pla(server_spool(1));
+
+    // A fetch that changes the lane's Spoolman record repaints and resyncs the
+    // slot on its own. The poll this case pins finds the record unchanged.
+    poll();
+    REQUIRE(backend->get_slot_info(0).remaining_weight_g == 850.0F);
+
+    // The slot's weight moves away from Spoolman's in memory alone, and the
+    // subjects show it.
+    SlotInfo moved = backend->get_slot_info(0);
+    moved.remaining_weight_g = 1000.0F;
+    REQUIRE(helix::test::apply_edit(*backend, 0, moved).success());
+    ams.sync_from_backend();
+    drain();
+    REQUIRE(lv_subject_get_int(ams.get_slot_fill_subject(0)) == 100);
+
+    // The server's number moves. The mock answers inside the fetch. One pass of
+    // the update queue runs that answer and nothing the answer queues in turn,
+    // so what the subjects show afterwards is the poll's own refresh.
+    server_spool(1).remaining_weight_g = 700.0;
+    fetch();
+    helix::ui::UpdateQueue::instance().drain();
+    REQUIRE(backend->get_slot_info(0).remaining_weight_g == 700.0F);
+
+    CHECK(lv_subject_get_int(ams.get_slot_fill_subject(0)) == 70);
+}
+
+TEST_CASE_METHOD(SpoolmanLaneFixture,
+                 "SpoolmanManager: only failures that reached Moonraker count toward the breaker",
+                 "[spoolman][toast]") {
+    const char* const method = "server.spoolman.proxy";
+    MoonrakerError queue_full;
+    queue_full.type = MoonrakerErrorType::QUEUE_FULL;
+    queue_full.method = method;
+    queue_full.message = "queue full";
+    struct Row {
+        const char* what;
+        MoonrakerError error;
+        bool counts;
+    };
+    const Row row = GENERATE_COPY(values<Row>({
+        {"connection lost", MoonrakerError::connection_lost(method), false},
+        {"transport queue full", queue_full, false},
+        {"an error Moonraker answered", MoonrakerError::json_rpc_error(method, "Spoolman down"),
+         true},
+        {"timeout", MoonrakerError::timeout(method, 30000), true},
+    }));
+    INFO(row.what);
+    helix::test::RegisteredBackend<AmsBackendMock> backend(2);
+    link(*backend, 0, 1);
+    link(*backend, 1, 0);
+    lv_xml_register_subject(
+        nullptr, "printer_has_spoolman",
+        get_printer_state().capabilities_state().subject(helix::Capability::HasSpoolman));
+    auto& mgr = SpoolmanManager::instance();
+    TA::set_consecutive_failures(mgr, 2); // one short of the breaker
+    helix::test::ToastLog toasts;
+
+    client.fail_next(method, row.error);
+    fetch();
+    drain();
+
+    CHECK(TA::cb_open(mgr) == row.counts);
+    if (!row.counts) {
+        CHECK(TA::consecutive_failures(mgr) == 2);
+        CHECK(toasts.shown.empty());
+    }
+}
+
+// A Spoolman fetch that times out is an ordinary network failure: the error
+// callback reports it and nothing more. In particular no exception may reach
+// the UpdateQueue drain — a throw there means some queued callback blew up,
+// which reads in the log as an error with no producer.
+TEST_CASE_METHOD(SpoolmanLaneFixture,
+                 "SpoolmanManager: a failed external-spool fetch reaches no queued callback",
+                 "[spoolman]") {
+    SlotInfo ext;
+    ext.spoolman_id = 135;
+    ext.material = "PLA";
+    helix::AmsStateTestAccess::seed_external_spool(ext);
+
+    const auto exceptions_before = helix::ui::UpdateQueueTestAccess::callback_exception_count();
+    client.set_mock_spoolman_enabled(false);
+
+    helix::TextLogCapture capture;
+    poll();
+
+    // The error path ran and reported where the fetch failed.
+    CHECK(capture.contains("Failed to fetch Spoolman spool 135"));
+    // And it threw nothing into the drain.
+    CHECK(helix::ui::UpdateQueueTestAccess::callback_exception_count() == exceptions_before);
+
+    AmsState::instance().clear_external_spool_info();
+}

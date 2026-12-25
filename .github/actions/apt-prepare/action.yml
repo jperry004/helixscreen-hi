@@ -1,0 +1,70 @@
+name: Prepare apt for a reliable install
+description: |
+  Points apt at archive.ubuntu.com and gives it its own timeouts, so a wedged
+  mirror fails fast instead of hanging the job.
+
+  Background: GitHub's Ubuntu runners default to azure.archive.ubuntu.com,
+  which intermittently stops answering. apt then sits in `Ign:` retry loops for
+  many minutes. nick-fields/retry cannot
+  rescue it: apt runs under sudo, so when the retry timeout fires the action's
+  `process.kill` gets EPERM and the step dies with `Error: kill EPERM` instead
+  of retrying. This action installs `helix-apt`, which runs apt as root under
+  coreutils `timeout` and retries, so a stalled fetch is killed and retried.
+
+  So prevent the hang instead of bounding it: send apt to a list of independent
+  mirrors in place of azure, and cap apt's own connection attempts so a bad
+  mirror surfaces in seconds.
+
+runs:
+  using: composite
+  steps:
+    - name: Point apt at a list of mirrors, away from azure
+      shell: bash
+      run: |
+        set -euo pipefail
+        # apt's mirror method moves on to the next entry when one fails, a DNS
+        # failure included, so one mirror going dark no longer stops the install.
+        list=/etc/apt/helix-mirrors.txt
+        printf '%s\n' \
+          http://archive.ubuntu.com/ubuntu \
+          http://us.archive.ubuntu.com/ubuntu | sudo tee "$list" >/dev/null
+        # Both layouts: 22.04 uses sources.list, deb822 lands in .sources. Runner
+        # images can also route sources through `mirror+file:/etc/apt/apt-mirrors.txt`,
+        # which names the azure mirror first. Every archive URL and runner mirror
+        # list becomes ours; security.ubuntu.com and ports.ubuntu.com stay as they are.
+        for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.sources \
+                 /etc/apt/sources.list.d/*.list; do
+          [ -f "$f" ] || continue
+          sudo sed -i -E \
+            -e "s#mirror\+file:[^ ]+#mirror+file:$list#g" \
+            -e "s#https?://(azure\.)?archive\.ubuntu\.com/ubuntu/?#mirror+file:$list#g" "$f"
+        done
+        if grep -rqs 'azure.archive.ubuntu.com' /etc/apt/sources.list /etc/apt/sources.list.d/; then
+          echo "::warning::an apt source still names azure.archive.ubuntu.com"
+        fi
+        sudo tee /etc/apt/apt.conf.d/99-helix-retries >/dev/null <<'CONF'
+        Acquire::Retries "3";
+        Acquire::http::Timeout "15";
+        Acquire::https::Timeout "15";
+        CONF
+        # `apt-get update` has been seen to go silent for 20 minutes after a
+        # mirror answered "Ign:" with no error, Acquire timeouts notwithstanding.
+        # `timeout` runs as root beside apt, so it can kill it; each attempt gets
+        # a hard cap and a lock wait, then the next attempt starts clean.
+        sudo tee /usr/local/bin/helix-apt >/dev/null <<'WRAP'
+        #!/usr/bin/env bash
+        for attempt in 1 2 3; do
+          echo "helix-apt attempt $attempt: apt-get $*"
+          if sudo env DEBIAN_FRONTEND=noninteractive timeout -k 10 300 apt-get -o DPkg::Lock::Timeout=120 "$@"; then
+            exit 0
+          fi
+          echo "helix-apt attempt $attempt failed or timed out" >&2
+          sleep 5
+        done
+        exit 1
+        WRAP
+        sudo chmod +x /usr/local/bin/helix-apt
+        echo "apt sources after rewrite:"
+        grep -rhoE '(mirror\+file:[^ ]+|https?://[a-z0-9.]+/ubuntu)' /etc/apt/sources.list \
+          /etc/apt/sources.list.d/ 2>/dev/null | sort -u || true
+        echo "mirrors, tried in order:"; cat "$list"

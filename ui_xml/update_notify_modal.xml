@@ -1,0 +1,43 @@
+<?xml version="1.0"?>
+<!-- Copyright (C) 2025-2026 356C LLC -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Update Notification Modal - Shown when auto-check finds an update -->
+<!-- NOTE: Backdrop created programmatically by Modal system -->
+<!-- Subjects: update_new_version, update_release_notes, update_changelog_visible -->
+<component>
+  <view name="update_notify_modal"
+        extends="dialog_frame" title="New Version Available" icon="download" hide_close="false"
+        close_callback="on_update_notify_close">
+
+    <!-- Version subtitle -->
+    <text_muted name="notify_version_text" width="100%" bind_text="update_version_text" long_mode="wrap"/>
+
+    <!-- View Changelog button (hidden when changelog is visible) -->
+    <lv_obj width="100%"
+            height="content" style_pad_all="0" style_border_width="0" flex_flow="row" style_flex_main_place="center"
+            scrollable="false">
+      <bind_flag_if_eq subject="update_changelog_visible" flag="hidden" ref_value="1"/>
+      <ui_button name="btn_toggle_changelog"
+                 width="content" height="#modal_button_height" text="View Changelog" variant="outline">
+        <event_cb trigger="clicked" callback="on_update_toggle_changelog"/>
+      </ui_button>
+    </lv_obj>
+
+    <!-- Changelog area (hidden by default, scrollable inset panel) -->
+    <lv_obj name="changelog_container"
+            width="100%" height="content" style_max_height="250" style_bg_color="#screen_bg" style_bg_opa="255"
+            style_radius="8" style_pad_left="#space_lg" style_pad_right="#space_lg" style_pad_top="#space_md"
+            style_pad_bottom="#space_md" scrollable="true" scroll_snap_y="none" hidden="true">
+      <bind_flag_if_not_eq subject="update_changelog_visible" flag="hidden" ref_value="1"/>
+      <ui_markdown name="changelog_text" width="100%" bind_text="update_release_notes"/>
+    </lv_obj>
+
+    <!-- Button row: Ignore | Install -->
+    <dialog_frame-footer>
+      <modal_button_row secondary_text="Ignore"
+                        secondary_callback="on_update_notify_ignore" primary_text="Install"
+                        primary_callback="on_update_notify_install"/>
+    </dialog_frame-footer>
+
+  </view>
+</component>

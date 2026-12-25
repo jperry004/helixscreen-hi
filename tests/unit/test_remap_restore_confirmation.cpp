@@ -1,0 +1,1414 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+/**
+ * @file test_remap_restore_confirmation.cpp
+ * @brief PrintStartController::restore_filament_mapping() must not treat a
+ *        restore it never delivered as done (#1270).
+ *
+ * Run with: ./build/bin/helix-tests "[remap-restore]"
+ *
+ * Background: every native backend's set_tool_mapping() routes into
+ * AmsSubscriptionBackend::execute_gcode(), which fires the RPC and returns
+ * AmsErrorHelper::success() unconditionally — failures land in an async callback
+ * that only logs. The controller branched on that return value, so a command
+ * Klipper refused counted as a restore. It then cleared the in-memory snapshot
+ * AND deleted pending_remap.json, destroying the record crash recovery replays.
+ *
+ * A halted Klipper at print end is the normal shape of a cancelled or errored
+ * print, which is exactly when restore runs — so this was not a rare path.
+ */
+
+#include "ui_ams_lane_settings.h"
+#include "ui_print_select_detail_view.h"
+#include "ui_print_start_controller.h"
+#include "ui_resume_dispatch.h"
+
+#include "../fake_moonraker_client.h"
+#include "../lvgl_test_fixture.h"
+#include "../test_helpers/cfs_test_access.h"
+#include "../test_helpers/config_dir_guard.h"
+#include "../test_helpers/log_capture.h"
+#include "../test_helpers/planted_gcode.h"
+#include "../test_helpers/print_start_controller_test_access.h"
+#include "../ui_test_utils.h"
+#include "ams_backend_ad5x_ifs.h"
+#include "ams_backend_afc.h"
+#include "ams_backend_cfs.h"
+#include "ams_backend_happy_hare.h"
+#include "ams_backend_mock.h"
+#include "ams_state.h"
+#include "app_globals.h"
+#include "config.h"
+#include "core/data_root_resolver.h"
+#include "core/static_panel_registry.h"
+#include "core/update_queue.h"
+#include "discovery_steps.h"
+#include "filament_op_dispatch.h"
+#include "moonraker_api.h"
+#include "moonraker_api_mock.h"
+#include "moonraker_client_mock.h"
+#include "print_job_ref.h"
+#include "print_start_checks.h"
+#include "printer_cache_registry.h"
+#include "printer_discovery.h"
+#include "printer_print_state.h"
+#include "printer_state.h"
+#include "slot_registry.h"
+#include "test_helpers/backend_harness.h"
+
+#include <algorithm>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <memory>
+#include <vector>
+
+#include "../catch_amalgamated.hpp"
+
+using namespace helix;
+using namespace helix::ui;
+
+namespace {
+
+// Counts the restore commands the controller actually dispatches. Returns
+// SUCCESS the way the real backends do (execute_gcode is fire-and-forget), so
+// the default mode pins the CONTROLLER's behavior rather than a mock that
+// reports failures the production code would never see. `refuse_remaps`
+// returns synchronous refusals instead — the shape a slot bound produces for
+// a lane on a unit the box is not reporting.
+class CountingAfcBackend : public AmsBackendAfc {
+  public:
+    CountingAfcBackend() : AmsBackendAfc(nullptr, nullptr) {}
+
+    AmsError can_set_tool_mapping(int, int slot_index) const override {
+        if (refuse_remaps) {
+            return AmsErrorHelper::invalid_slot(lane_noun(), slot_index, 3);
+        }
+        if (reported_slots >= 0 && slot_index >= reported_slots) {
+            return AmsErrorHelper::invalid_slot(lane_noun(), slot_index, reported_slots - 1);
+        }
+        return AmsErrorHelper::success();
+    }
+
+    AmsError set_tool_mapping_impl(int tool_number, int slot_index) override {
+        calls.push_back({tool_number, slot_index});
+        if (refuse_past_check) {
+            return AmsErrorHelper::not_supported("write failed after the checks");
+        }
+        return can_set_tool_mapping(tool_number, slot_index);
+    }
+
+    // The lanes the backend reports, when a test sets reported_slots.
+    AmsSystemInfo get_system_info() const override {
+        AmsSystemInfo info = AmsBackendAfc::get_system_info();
+        if (reported_slots >= 0) {
+            info.total_slots = reported_slots;
+        }
+        return info;
+    }
+
+    std::vector<int> get_tool_mapping() const override {
+        return current;
+    }
+
+    // Confirmation support is opt-in per test. Real AFC returns true, but the
+    // delivery-gate tests below are about backends in general, so they run with
+    // it off and pin the can't-confirm fallback. The confirmation tests turn it
+    // on explicitly.
+    bool reports_firmware_tool_mapping() const override {
+        return echoes_firmware;
+    }
+
+    uint64_t firmware_tool_mapping_generation() const override {
+        return generation;
+    }
+
+    /// Simulate a firmware report landing: the printer tells us `mapping`.
+    void firmware_reports(std::vector<int> mapping) {
+        current = std::move(mapping);
+        ++generation;
+    }
+
+    /// Simulate an OPTIMISTIC local write — the shape that must never confirm.
+    void locally_assume(std::vector<int> mapping) {
+        current = std::move(mapping);
+    }
+
+    struct Call {
+        int tool;
+        int slot;
+    };
+    std::vector<Call> calls;
+    std::vector<int> current;
+    bool refuse_remaps = false;
+    int reported_slots = -1; ///< lanes past this are refused, as a detached unit's are
+    /// Refuse after can_set_tool_mapping() passes, as an AD5X write_ifs_var failure does.
+    bool refuse_past_check = false;
+    bool echoes_firmware = false;
+    uint64_t generation = 0;
+};
+
+// Installs a counting backend at index 0 and removes it on scope exit.
+struct ScopedCountingBackend {
+    CountingAfcBackend* backend = nullptr;
+
+    explicit ScopedCountingBackend(std::vector<int> current_mapping) {
+        // The confirmation observer hangs off AmsState's data-revision subject.
+        // Without init_subjects() that subject is never initialized, so it
+        // notifies nobody and every confirmation silently fails to arrive.
+        AmsState::instance().init_subjects(true);
+        auto be = std::make_unique<CountingAfcBackend>();
+        be->current = std::move(current_mapping);
+        backend = be.get();
+        AmsState::instance().set_backend(std::move(be));
+    }
+    ~ScopedCountingBackend() {
+        AmsState::instance().set_backend(nullptr);
+    }
+};
+
+// Controller + the PrinterState it observes, wired the way the panel does.
+struct Harness {
+    MoonrakerClientMock client{MoonrakerClientMock::PrinterType::VORON_24};
+    PrinterState ps;
+    MoonrakerAPIMock api{client, ps};
+    PrintStartController controller{ps, &api};
+
+    Harness() {
+        ps.init_subjects(false);
+    }
+    // A start's answer reaches ps through the queue; run it before ps goes.
+    // A restart builds the process-wide print-select panel around this api.
+    ~Harness() {
+        helix::ui::UpdateQueue::instance().drain();
+        StaticPanelRegistry::instance().destroy_all();
+    }
+
+    /// Tick AmsState's data-revision subject the way a synced backend event
+    /// does, then drain so the observer body actually runs.
+    static void ams_data_tick() {
+        auto* rev = AmsState::instance().get_ams_data_revision_subject();
+        lv_subject_set_int(rev, lv_subject_get_int(rev) + 1);
+        helix::ui::UpdateQueue::instance().drain();
+    }
+
+    void set_klippy(KlippyState state) {
+        // _sync writes the subject without the async hop, but observe<int>'s
+        // handler still lands on the UpdateQueue (core/observer_factory.h:371), so the
+        // deferred-restore observer only runs on a drain. Skipping it makes the
+        // retry look like it never fired.
+        ps.set_klippy_state_sync(state);
+        helix::ui::UpdateQueue::instance().drain();
+    }
+
+    /// Drive print_stats through the real parse the way Moonraker deltas do.
+    /// Hand-writing the subjects would skip publish_lifecycle_state(), whose
+    /// derivation is exactly what the #1386 tests exercise.
+    void report(const std::string& job_state, const std::string& filename) {
+        nlohmann::json status = {{"print_stats", {{"state", job_state}, {"filename", filename}}}};
+        ps.update_from_status(status);
+        helix::ui::UpdateQueue::instance().drain();
+    }
+};
+
+/// The printer's own map the pending record holds, as AmsState publishes it.
+const std::vector<int>& pending_mapping() {
+    return AmsState::instance().pending_tool_map_restore().mapping;
+}
+
+/// Write pending_remap.json in the test's config dir, as a crashed run leaves it.
+std::filesystem::path
+write_pending_record(const std::string& text = "{\"backend_index\":0,\"tool_mapping\":[2,1]}") {
+    const auto record = std::filesystem::path(helix::get_user_config_dir()) / "pending_remap.json";
+    std::filesystem::create_directories(record.parent_path());
+    std::ofstream(record) << text;
+    return record;
+}
+
+/// A config folder of its own, a counting backend mapping T0->1, T1->2, and a controller on a
+/// ready Klipper with `view` as its detail view.
+struct RemapFixture : LVGLTestFixture {
+    ConfigDirGuard config_dir{"remap_restore"};
+    ScopedCountingBackend be{{1, 2}};
+    helix::ui::PrintSelectDetailView view;
+    Harness h;
+
+    RemapFixture() {
+        h.set_klippy(KlippyState::READY);
+        h.controller.set_detail_view(&view);
+    }
+
+    /// The printer's own map, held for restore.
+    void seed(std::vector<int> mapping = {2, 1}) {
+        PrintStartControllerTestAccess::seed_saved_mapping(h.controller, std::move(mapping));
+    }
+};
+
+} // namespace
+
+// The #1270 failure: Klipper refuses everything, controller declares victory
+
+TEST_CASE_METHOD(RemapFixture,
+                 "remap restore: a halted Klipper keeps the saved mapping, and ready sends it",
+                 "[remap-restore][1270]") {
+    auto state = GENERATE(KlippyState::SHUTDOWN, KlippyState::ERROR, KlippyState::STARTUP);
+    h.set_klippy(state);
+
+    // Print ended with T0->slot 2, T1->slot 1 needing to go back.
+    seed();
+
+    PrintStartControllerTestAccess::restore(h.controller);
+
+    // Nothing can be delivered to a halted Klipper, so nothing should be sent...
+    CHECK(be.backend->calls.empty());
+    // ...and above all the snapshot must survive. Clearing it here is what
+    // stranded the printer on the print's mapping with no record of the real one.
+    CHECK_FALSE(pending_mapping().empty());
+    CHECK(AmsState::instance().pending_tool_map_restore().backend_index == 0);
+
+    // Klipper comes back (FIRMWARE_RESTART): the deferred restore goes out on its own, or the
+    // snapshot would wait for a full app restart.
+    h.set_klippy(KlippyState::READY);
+    CHECK(be.backend->calls.size() == 2);
+    CHECK(pending_mapping().empty());
+}
+
+// A retained record retries once the backend would accept every refused entry,
+// which is when a reattached unit's lanes are reported again. Klipper READY
+// alone comes before that report, and a job holding the machine must not have
+// its tools re-routed under it.
+TEST_CASE_METHOD(RemapFixture,
+                 "remap restore: a refused record retries once the backend accepts it",
+                 "[remap-restore][1684]") {
+    be.backend->reported_slots = 2; // the unit carrying lane 2 is detached
+
+    seed();
+    PrintStartControllerTestAccess::restore(h.controller);
+    helix::ui::UpdateQueue::instance().drain();
+    REQUIRE(be.backend->calls.size() == 2); // T0->2 refused, T1->1 sent
+    REQUIRE_FALSE(pending_mapping().empty());
+
+    SECTION("a Klipper restart and data that leaves the lanes alone retry nothing") {
+        h.set_klippy(KlippyState::STARTUP);
+        h.set_klippy(KlippyState::READY);
+        Harness::ams_data_tick();
+        CHECK(be.backend->calls.size() == 2);
+
+        be.backend->reported_slots = 4;
+        Harness::ams_data_tick();
+        CHECK(be.backend->calls.size() == 4);
+        CHECK(pending_mapping().empty());
+    }
+
+    SECTION("the lanes returning mid-print wait for the job to end") {
+        h.report("printing", "benchy.gcode");
+        be.backend->reported_slots = 4;
+        Harness::ams_data_tick();
+        CHECK(be.backend->calls.size() == 2);
+
+        h.report("paused", "benchy.gcode");
+        Harness::ams_data_tick();
+        CHECK(be.backend->calls.size() == 2);
+
+        h.report("complete", "benchy.gcode");
+        Harness::ams_data_tick();
+        CHECK(be.backend->calls.size() == 4);
+        CHECK(pending_mapping().empty());
+    }
+}
+
+// An unrestored map is still the printer's own (prestonbrown/helixscreen#1859)
+
+namespace {
+helix::ToolMapping
+row(int tool, int slot, bool picked,
+    helix::ToolMapping::MatchReason reason = helix::ToolMapping::MatchReason::FIRMWARE_MAPPING) {
+    helix::ToolMapping m;
+    m.tool_index = tool;
+    m.mapped_slot = slot;
+    m.mapped_backend = 0;
+    m.user_picked = picked;
+    m.reason = reason;
+    return m;
+}
+} // namespace
+
+TEST_CASE_METHOD(RemapFixture,
+                 "remap restore: another controller's print start stands down a deferred restore",
+                 "[remap-restore][1859]") {
+    // The fixture's controller is A, whose restore is waiting on Klipper.
+    h.set_klippy(KlippyState::SHUTDOWN);
+    seed();
+    PrintStartControllerTestAccess::restore(h.controller);
+    REQUIRE(be.backend->calls.empty());
+
+    // Controller B (a queued-job start) remaps T1 for its own print.
+    PrintStartController b{h.ps, &h.api};
+    b.set_detail_view(&view);
+    view.set_filament_mappings({row(1, 3, true)});
+    REQUIRE(PrintStartControllerTestAccess::apply_remaps(b));
+    REQUIRE(be.backend->calls.size() == 1);
+
+    // A's deferral fires on READY, but B's print owns the record now.
+    h.set_klippy(KlippyState::READY);
+    CHECK(be.backend->calls.size() == 1);
+    CHECK(pending_mapping() == std::vector<int>{2, 1});
+    b.set_detail_view(nullptr);
+}
+
+TEST_CASE_METHOD(RemapFixture, "remap restore: a print that sends nothing keeps the pending record",
+                 "[remap-restore][1859]") {
+    be.backend->reported_slots = 2; // T0's own lane 2 is on a detached unit
+    seed();
+    PrintStartControllerTestAccess::restore(h.controller);
+    REQUIRE(be.backend->calls.size() == 2); // T0 refused, T1 sent
+
+    // Print B's pick matches the live table, so nothing goes out, but B's end
+    // still owes the printer its map: start arms the restore on this answer.
+    view.set_filament_mappings({row(1, 2, true)});
+    const bool restore_owed = PrintStartControllerTestAccess::apply_remaps(h.controller);
+    CHECK(restore_owed);
+    CHECK(be.backend->calls.size() == 2);
+    CHECK(pending_mapping() == std::vector<int>{2, 1});
+    if (restore_owed) {
+        PrintStartControllerTestAccess::observe_for_restore(h.controller);
+    }
+    h.report("printing", "b.gcode");
+
+    SECTION("the unit back by B's end gets T0's lane restored") {
+        be.backend->reported_slots = 4;
+        h.report("complete", "b.gcode");
+        REQUIRE(be.backend->calls.size() == 4);
+        CHECK(be.backend->calls[2].tool == 0);
+        CHECK(be.backend->calls[2].slot == 2);
+    }
+
+    SECTION("a unit still gone at B's end lets T0's entry go") {
+        h.report("complete", "b.gcode");
+        REQUIRE(be.backend->calls.size() == 3);
+        CHECK(be.backend->calls[2].tool == 1);
+        CHECK(be.backend->calls[2].slot == 1);
+        CHECK(pending_mapping().empty());
+
+        be.backend->reported_slots = 4;
+        Harness::ams_data_tick();
+        CHECK(be.backend->calls.size() == 3);
+    }
+}
+
+TEST_CASE_METHOD(RemapFixture,
+                 "remap restore: a tool mapped by hand outside a print is not reverted",
+                 "[remap-restore][1859]") {
+    be.backend->reported_slots = 2;
+    seed();
+
+    SECTION("the edit becomes the tool's entry") {
+        be.backend->locally_assume({3, 2}); // the user put T0 on lane 3
+        helix::ui::adopt_hand_tool_mapping(0, 3);
+        CHECK(pending_mapping() == std::vector<int>{3, 1});
+        be.backend->reported_slots = 4;
+        PrintStartControllerTestAccess::restore(h.controller);
+        REQUIRE(be.backend->calls.size() == 1);
+        CHECK(be.backend->calls[0].tool == 1);
+    }
+
+    SECTION("an edit that leaves nothing to restore ends the record") {
+        be.backend->locally_assume({2, 1});
+        helix::ui::adopt_hand_tool_mapping(1, 1);
+        CHECK(pending_mapping().empty());
+    }
+}
+
+TEST_CASE_METHOD(RemapFixture, "remap restore: each printer keeps its own pending record on disk",
+                 "[remap-restore][1859]") {
+    auto* cfg = Config::get_instance();
+    const std::string printer_a = "remap-printer-a";
+    cfg->add_printer(printer_a, nlohmann::json{{"printer_name", "A"}});
+    cfg->add_printer("remap-printer-b", nlohmann::json{{"printer_name", "B"}});
+    REQUIRE(cfg->set_active_printer(printer_a));
+
+    // Printer A: a print remapped T1, and its restore is still pending.
+    seed();
+    view.set_filament_mappings({row(1, 3, true)});
+    REQUIRE(PrintStartControllerTestAccess::apply_remaps(h.controller));
+
+    // Switch to B, which prints with a remap of its own.
+    helix::PrinterCacheRegistry::instance().invalidate_all();
+    REQUIRE(cfg->set_active_printer("remap-printer-b"));
+    view.set_filament_mappings({row(0, 3, true)});
+    REQUIRE(PrintStartControllerTestAccess::apply_remaps(h.controller));
+
+    // Back to A: startup replays A's record, not B's.
+    helix::PrinterCacheRegistry::instance().invalidate_all();
+    REQUIRE(cfg->set_active_printer(printer_a));
+    be.backend->calls.clear();
+    h.controller.recover_pending_remap(ReportedPrintActivity::Idle);
+    REQUIRE(be.backend->calls.size() == 2);
+    CHECK(be.backend->calls[0].tool == 0);
+    CHECK(be.backend->calls[0].slot == 2);
+    CHECK(be.backend->calls[1].tool == 1);
+    CHECK(be.backend->calls[1].slot == 1);
+
+    // A's restore landing clears A's entry only.
+    const auto record = std::filesystem::path(helix::get_user_config_dir()) / "pending_remap.json";
+    REQUIRE(std::filesystem::exists(record));
+    std::ifstream ifs(record);
+    const std::string text((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    const auto j = nlohmann::json::parse(text, nullptr, false);
+    CHECK_FALSE(j["printers"].contains(printer_a));
+    CHECK(j["printers"].contains("remap-printer-b"));
+}
+
+TEST_CASE_METHOD(RemapFixture,
+                 "remap restore: a refused restore carried through a print clears once confirmed",
+                 "[remap-restore][1859]") {
+    be.backend->echoes_firmware = true;
+    be.backend->reported_slots = 2;
+    seed();
+    PrintStartControllerTestAccess::restore(h.controller);
+    REQUIRE(be.backend->calls.size() == 2);
+    be.backend->firmware_reports({1, 1}); // T1's restore landed, T0's was refused
+
+    // Print B remaps T1 and runs to completion.
+    view.set_filament_mappings({row(1, 0, true)});
+    REQUIRE(PrintStartControllerTestAccess::apply_remaps(h.controller));
+    REQUIRE(be.backend->calls.size() == 3);
+    be.backend->firmware_reports({1, 0});
+    PrintStartControllerTestAccess::observe_for_restore(h.controller);
+    h.report("printing", "b.gcode");
+
+    // The unit is back by B's end, so the whole original map goes out.
+    be.backend->reported_slots = 4;
+    h.report("complete", "b.gcode");
+    REQUIRE(be.backend->calls.size() == 5);
+    CHECK(be.backend->calls[3].tool == 0);
+    CHECK(be.backend->calls[3].slot == 2);
+    CHECK(be.backend->calls[4].tool == 1);
+    CHECK(be.backend->calls[4].slot == 1);
+    REQUIRE(pending_mapping() == std::vector<int>{2, 1});
+
+    be.backend->firmware_reports({2, 1});
+    Harness::ams_data_tick();
+    CHECK(pending_mapping().empty());
+}
+
+TEST_CASE_METHOD(RemapFixture, "remap restore: a record from another filament system is not reused",
+                 "[remap-restore][1859]") {
+    be.backend->echoes_firmware = true;
+    be.backend->firmware_reports({1, 2});
+    AmsState::instance().set_pending_tool_map_restore(AmsType::HAPPY_HARE, {2, 1});
+
+    SECTION("print start snapshots the live table instead") {
+        CHECK(AmsState::instance().collect_firmware_routing().head(0) == 1);
+        // T0's row names the dropped record's lane; it is a seed, not a pick.
+        view.set_filament_mappings({row(0, 2, false), row(1, 3, true)});
+        REQUIRE(PrintStartControllerTestAccess::apply_remaps(h.controller));
+        REQUIRE(be.backend->calls.size() == 1);
+        CHECK(be.backend->calls[0].tool == 1);
+        CHECK(pending_mapping() == std::vector<int>{1, 2});
+    }
+
+    SECTION("a restore drops it without sending") {
+        PrintStartControllerTestAccess::restore(h.controller);
+        CHECK(be.backend->calls.empty());
+        CHECK(pending_mapping().empty());
+    }
+}
+
+namespace {
+/// The AD5X IFS backend on Z-Mod with the built-in AFC, registered as the
+/// active backend: the shape every Z-Mod AD5X print start runs against.
+struct ScopedZmodIfsBackend {
+    explicit ScopedZmodIfsBackend(bool builtin_afc = true) {
+        AmsState::instance().init_subjects(true);
+        auto be = std::make_unique<AmsBackendAd5xIfs>(nullptr, nullptr);
+        helix::PrinterDiscovery hw;
+        auto objects = nlohmann::json::array(
+            {"zmod", "zmod_color", "zmod_ifs", "filament_motion_sensor ifs_motion_sensor"});
+        if (builtin_afc) {
+            for (const char* o : {"AFC", "AFC_IFS IFS", "AFC_lane lane1", "AFC_lane lane2",
+                                  "AFC_lane lane3", "AFC_lane lane4"}) {
+                objects.push_back(o);
+            }
+        }
+        hw.parse_objects(objects);
+        be->set_discovery(hw);
+        AmsState::instance().set_backend(std::move(be));
+    }
+    ~ScopedZmodIfsBackend() {
+        AmsState::instance().set_backend(nullptr);
+    }
+};
+} // namespace
+
+TEST_CASE("print start on a Z-Mod AD5X carries the card's map only with the built-in AFC",
+          "[remap-restore][print_start_params][2033]") {
+    LVGLTestFixture fx;
+    ConfigDirGuard config_dir{"ifs_print_start_tools"};
+    const bool builtin_afc = GENERATE(true, false);
+    CAPTURE(builtin_afc);
+    ScopedZmodIfsBackend be{builtin_afc};
+    Harness h;
+    helix::ui::PrintSelectDetailView view;
+    h.controller.set_detail_view(&view);
+    // T0 picked onto port 3, T1 a seed on port 1, T2 Auto, which stays empty.
+    helix::ToolMapping auto_row = row(2, 1, false);
+    auto_row.is_auto = true;
+    view.set_filament_mappings({row(0, 2, true), row(1, 0, false), auto_row});
+
+    CHECK(h.controller.print_start_params() ==
+          (builtin_afc ? helix::PrintStartParams{{"tools", "3,1"}} : helix::PrintStartParams{}));
+    h.controller.set_detail_view(nullptr);
+}
+
+TEST_CASE("a reprint on Z-Mod sends no tool map it would have to guess",
+          "[remap-restore][print_start_params][2033]") {
+    LVGLTestFixture fx;
+    ConfigDirGuard config_dir{"reprint_tools"};
+    ScopedZmodIfsBackend be;
+    Harness h;
+    h.set_klippy(KlippyState::READY);
+
+    SECTION("a reprint from the print status panel") {
+        h.controller.initiate_reprint("cube.gcode", "", {0, 1}, nullptr, nullptr);
+    }
+    SECTION("a PA tower, whose routing names heads") {
+        h.controller.initiate_reprint_with_routing("pa_tower.gcode", {0}, {{0, 0}}, nullptr,
+                                                   nullptr);
+    }
+    // The reprint reads the file for its pre-print checks first.
+    for (int i = 0; i < 8; ++i) {
+        helix::ui::UpdateQueue::instance().drain();
+    }
+    REQUIRE(h.api.job_mock().started_print_params().size() == 1);
+    CHECK(h.api.job_mock().started_print_params()[0].empty());
+}
+
+TEST_CASE("remap restore: a printer switch drops the record", "[remap-restore][1859]") {
+    LVGLTestFixture fx;
+    // A re-init registers AmsState's invalidator, which clearing the registry drops.
+    helix::AmsState::instance().deinit_subjects();
+    helix::AmsState::instance().init_subjects(true);
+    ScopedCountingBackend be{{1, 2}};
+    Harness h;
+    h.set_klippy(KlippyState::READY);
+    PrintStartControllerTestAccess::seed_saved_mapping(h.controller, {2, 1});
+
+    helix::PrinterCacheRegistry::instance().invalidate_all();
+    CHECK(pending_mapping().empty());
+    PrintStartControllerTestAccess::restore(h.controller);
+    CHECK(be.backend->calls.empty());
+}
+
+TEST_CASE_METHOD(RemapFixture, "remap restore: an unparsable record file is moved aside",
+                 "[remap-restore][1859]") {
+    const std::string torn = "{\"printers\":{\"other\":{\"backend_ind";
+    const auto record = write_pending_record(torn);
+    const auto aside = std::filesystem::path(record.string() + ".corrupt");
+    const auto contents = [](const std::filesystem::path& p) {
+        std::ifstream ifs(p);
+        return std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    };
+
+    // A print start with a remap persists over an empty file, the torn bytes kept aside.
+    seed();
+    view.set_filament_mappings({row(1, 3, true)});
+    REQUIRE(PrintStartControllerTestAccess::apply_remaps(h.controller));
+    CHECK(contents(aside) == torn);
+    const auto j = nlohmann::json::parse(contents(record), nullptr, false);
+    REQUIRE(j.is_object());
+    CHECK(j["printers"].contains(Config::get_instance()->get_active_printer_id()));
+}
+
+TEST_CASE_METHOD(RemapFixture,
+                 "remap restore: a tool unmapped before the print does not hold the record open",
+                 "[remap-restore][1859]") {
+    be.backend->current = {1, 0}; // the print mapped T1, which had no lane
+    be.backend->echoes_firmware = true;
+    seed({2, -1});
+
+    SECTION("the firmware confirming T0 ends it") {
+        PrintStartControllerTestAccess::restore(h.controller);
+        REQUIRE(be.backend->calls.size() == 1);
+        be.backend->firmware_reports({2, 0});
+        Harness::ams_data_tick();
+        CHECK(pending_mapping().empty());
+    }
+
+    SECTION("a print start finding T0 already back ends it") {
+        be.backend->firmware_reports({2, 0});
+        view.set_filament_mappings({row(0, 2, true)});
+        CHECK_FALSE(PrintStartControllerTestAccess::apply_remaps(h.controller));
+        CHECK(pending_mapping().empty());
+    }
+}
+
+TEST_CASE_METHOD(
+    RemapFixture,
+    "remap restore: a lane settings edit updates the record only on the backend it was taken "
+    "from",
+    "[remap-restore][1859]") {
+    auto second_owned = std::make_unique<CountingAfcBackend>();
+    second_owned->current = {1, 2};
+    CountingAfcBackend* const second = second_owned.get();
+    REQUIRE(AmsState::instance().add_backend(std::move(second_owned)) == 1);
+    seed();
+    const bool other = GENERATE(false, true);
+    CAPTURE(other);
+
+    // The record is backend 0's.
+    CountingAfcBackend* const edited = other ? second : be.backend;
+    REQUIRE(helix::ui::lane_settings::commit_assigned_tool(*edited, 3, 0));
+    CHECK(edited->calls.size() == 1);
+    CHECK((other ? be.backend : second)->calls.empty());
+    CHECK(pending_mapping() == (other ? std::vector<int>{2, 1} : std::vector<int>{3, 1}));
+}
+
+TEST_CASE_METHOD(RemapFixture, "remap restore: a hand edit that takes a saved lane releases it",
+                 "[remap-restore][1859]") {
+    be.backend->current = {0, 3, 1};
+    // The printer's own map had T1 on lane 2 and T2 on lane 1.
+    seed({0, 2, 1});
+
+    // The user puts T0 on lane 2 by hand; a lane-keyed table unmaps T1 there.
+    be.backend->locally_assume({2, -1, 0});
+    helix::ui::adopt_hand_tool_mapping(0, 2);
+    CHECK(pending_mapping() == std::vector<int>{2, -1, 1});
+
+    PrintStartControllerTestAccess::restore(h.controller);
+    REQUIRE(be.backend->calls.size() == 1); // T2 back on lane 1; nothing takes lane 2
+    CHECK(be.backend->calls[0].tool == 2);
+    CHECK(be.backend->calls[0].slot == 1);
+}
+
+TEST_CASE_METHOD(RemapFixture, "remap restore: a print with only Auto rows keeps the held record",
+                 "[remap-restore][1859]") {
+    seed();
+
+    helix::ToolMapping auto_row;
+    auto_row.tool_index = 0;
+    auto_row.is_auto = true;
+    view.set_filament_mappings({auto_row});
+    PrintStartControllerTestAccess::apply_remaps(h.controller);
+    CHECK(pending_mapping() == std::vector<int>{2, 1});
+    CHECK(AmsState::instance().pending_tool_map_restore().backend_index == 0);
+}
+
+TEST_CASE_METHOD(RemapFixture, "remap restore: startup replays only the active printer's record",
+                 "[remap-restore][1859][remap-restart]") {
+    const std::string active = Config::get_instance()->get_active_printer_id();
+    const std::string entry = "{\"backend_index\":0,\"tool_mapping\":[2,1]}";
+
+    SECTION("another printer's record is left alone") {
+        const auto record =
+            write_pending_record("{\"printers\":{\"" + active + "-other\":" + entry + "}}");
+        h.controller.recover_pending_remap(ReportedPrintActivity::Idle);
+        CHECK(be.backend->calls.empty());
+        CHECK(pending_mapping().empty());
+        CHECK(std::filesystem::exists(record));
+    }
+
+    SECTION("the active printer's record is restored and cleared through the installer's link") {
+        const auto link = write_pending_record("{\"printers\":{\"" + active + "\":" + entry + "}}");
+        const auto target = config_dir.dir / "printer_data_pending_remap.json";
+        std::filesystem::rename(link, target);
+        std::filesystem::create_symlink(target, link);
+        h.controller.recover_pending_remap(ReportedPrintActivity::Idle);
+        CHECK(be.backend->calls.size() == 2);
+        CHECK(std::filesystem::is_symlink(link));
+        std::ifstream ifs(target);
+        CHECK(std::string(std::istreambuf_iterator<char>(ifs), {}) == "{}\n");
+    }
+
+    SECTION("a print still running keeps it until that print ends") {
+        const auto record = write_pending_record(entry);
+        // Discovery's status says a job runs; the print subjects still read the boot default.
+        h.controller.recover_pending_remap(ReportedPrintActivity::Active);
+        h.report("printing", "remapped.gcode");
+        CHECK(be.backend->calls.empty());
+        h.report("complete", "remapped.gcode");
+        CHECK(be.backend->calls.size() == 2);
+        CHECK_FALSE(std::filesystem::exists(record));
+    }
+}
+
+TEST_CASE_METHOD(RemapFixture,
+                 "remap restore: a replay with no print state waits for the printer's word",
+                 "[remap-restore][remap-restart]") {
+    helix::test::FakeMoonrakerClient client;
+    MoonrakerAPI api{client, h.ps};
+    PrintStartController controller{h.ps, &api};
+    const auto record = write_pending_record();
+    // A failed subscribe: nothing says whether the boot-default idle is real.
+    controller.recover_pending_remap(ReportedPrintActivity::Unknown);
+    CHECK(be.backend->calls.empty());
+    CHECK(std::filesystem::exists(record));
+    REQUIRE(client.rpc_count("printer.objects.query") == 1);
+    const auto answer = [&client](const std::string& state) {
+        client.rpc_calls.back().success_cb(
+            nlohmann::json{{"result", {{"status", {{"print_stats", {{"state", state}}}}}}}});
+        helix::ui::UpdateQueue::instance().drain();
+    };
+
+    SECTION("an idle answer restores") {
+        answer("standby");
+        CHECK(be.backend->calls.size() == 2);
+    }
+
+    SECTION("a running answer waits for the printer's report") {
+        answer("printing");
+        CHECK(be.backend->calls.empty());
+        h.report("standby", "");
+        CHECK(be.backend->calls.size() == 2);
+    }
+
+    SECTION("an answer behind a real report is stale") {
+        h.report("printing", "remapped.gcode");
+        answer("standby");
+        CHECK(be.backend->calls.empty());
+        h.report("complete", "remapped.gcode");
+        CHECK(be.backend->calls.size() == 2);
+    }
+
+    SECTION("an answer after the restore finished acts on nothing") {
+        PrintStartControllerTestAccess::restore(controller);
+        REQUIRE(be.backend->calls.size() == 2);
+        // A reconnect replays a record for a print that is running.
+        write_pending_record();
+        controller.recover_pending_remap(ReportedPrintActivity::Active);
+        answer("standby");
+        CHECK(be.backend->calls.size() == 2);
+        AmsState::instance().clear_pending_tool_map_restore();
+    }
+}
+
+TEST_CASE_METHOD(
+    RemapFixture,
+    "remap restore: a replay with no print state restores on the printer's first report",
+    "[remap-restore][remap-restart]") {
+    // No API, so nothing is asked: only a print_stats report ends the wait.
+    auto controller = std::make_unique<PrintStartController>(h.ps, nullptr);
+    const auto record = write_pending_record();
+    controller->recover_pending_remap(ReportedPrintActivity::Unknown);
+    REQUIRE(be.backend->calls.empty());
+
+    SECTION("an idle report restores") {
+        h.report("standby", "");
+        CHECK(be.backend->calls.size() == 2);
+        CHECK_FALSE(std::filesystem::exists(record));
+    }
+
+    SECTION("a running report restores at that job's end") {
+        h.report("printing", "remapped.gcode");
+        CHECK(be.backend->calls.empty());
+        h.report("complete", "remapped.gcode");
+        CHECK(be.backend->calls.size() == 2);
+    }
+
+    SECTION("a new print's remap drops the wait") {
+        controller->set_detail_view(&view);
+        view.set_filament_mappings({row(1, 3, true)});
+        REQUIRE(PrintStartControllerTestAccess::apply_remaps(*controller));
+        REQUIRE(be.backend->calls.size() == 1);
+        PrintStartControllerTestAccess::observe_for_restore(*controller);
+        // The idle report that lands before the print is prepared reverts nothing.
+        h.report("standby", "");
+        CHECK(be.backend->calls.size() == 1);
+        controller->set_detail_view(nullptr);
+        AmsState::instance().clear_pending_tool_map_restore();
+    }
+
+    SECTION("a controller destroyed while waiting says it will not restore") {
+        LogCapture log;
+        controller.reset();
+        CHECK(log.count_containing("Destroyed with pending remap restore") == 1);
+        CHECK(std::filesystem::exists(record));
+        AmsState::instance().clear_pending_tool_map_restore();
+    }
+}
+
+TEST_CASE_METHOD(RemapFixture,
+                 "remap restore: discovery replays on its own status, not the print subjects",
+                 "[remap-restore][remap-restart]") {
+    auto& ps = ::get_printer_state();
+    ps.set_klippy_state_sync(KlippyState::READY);
+    helix::ui::UpdateQueue::instance().drain();
+    const auto record = write_pending_record();
+    const auto [status, sends] = GENERATE(table<nlohmann::json, size_t>({
+        {{{"print_stats", {{"state", "printing"}}}}, 0},
+        {nlohmann::json::object(), 0},
+        {{{"print_stats", {{"state", "standby"}}}}, 2},
+    }));
+    CAPTURE(status.dump());
+
+    PrinterDiscovery snapshot;
+    const bool subject_active =
+        lv_subject_get_int(ps.print_state().get_print_active_subject()) != 0;
+    // A client that never answers: the unknown row's print_stats query stays unanswered.
+    helix::test::FakeMoonrakerClient client;
+    MoonrakerAPI api{client, ps};
+    DiscoveryContext ctx{api,
+                         client,
+                         api.hardware(),
+                         snapshot,
+                         status,
+                         nullptr,
+                         nullptr,
+                         nullptr,
+                         1,
+                         false,
+                         discovery_print_active(subject_active, status)};
+    for (const DiscoveryStep& step : discovery_core_steps()) {
+        if (std::string(step.name) == "pending_remap_recovery") {
+            step.run(ctx);
+        }
+    }
+    helix::ui::UpdateQueue::instance().drain();
+    CHECK(be.backend->calls.size() == sends);
+    CHECK(client.rpc_count("printer.objects.query") == (status.empty() ? 1 : 0));
+    AmsState::instance().clear_pending_tool_map_restore();
+}
+
+namespace {
+
+/// A CFS backend whose gcode is captured instead of sent.
+class CapturingCfsBackend : public helix::printer::AmsBackendCfs {
+  public:
+    using AmsBackendCfs::AmsBackendCfs;
+    CapturingCfsBackend() : AmsBackendCfs(nullptr, nullptr) {}
+    AmsError execute_gcode(const std::string& gcode) override {
+        sent.push_back(gcode);
+        return AmsErrorHelper::success();
+    }
+    std::vector<std::string> sent;
+};
+
+nlohmann::json cfs_unit() {
+    return {{"state", "connect"},   {"filament", "None"},    {"vender", {"none"}},
+            {"remain_len", {"-1"}}, {"color_value", {"-1"}}, {"material_type", {"-1"}}};
+}
+
+/// A stock box frame reporting units T1..T<units>, T0 routed to T1A.
+nlohmann::json cfs_box_frame(int units) {
+    nlohmann::json box = {{"state", "connect"},
+                          {"filament", 0},
+                          {"enable", 1},
+                          {"filament_useup", 0},
+                          {"map", {{"T1A", "T1A"}}}};
+    for (int u = 1; u <= units; ++u) {
+        box["T" + std::to_string(u)] = cfs_unit();
+    }
+    return {{"params", nlohmann::json::array({nlohmann::json{{"box", box}}, 0})}};
+}
+
+std::vector<std::string> print_map_lines(const MoonrakerClientMock& client) {
+    std::vector<std::string> lines;
+    for (const auto& script : client.gcode_script_history()) {
+        if (script.find("BOX_PRINT_MAP") != std::string::npos) {
+            lines.push_back(script);
+        }
+    }
+    return lines;
+}
+
+/// A started CFS backend as AmsState's, fed by the frames a case fires, and a controller.
+struct ForkBoxFixture : LVGLTestFixture {
+    helix::test::WiredBackend<CapturingCfsBackend>* cfs = nullptr;
+    Harness h;
+
+    ForkBoxFixture() {
+        AmsState::instance().init_subjects(true);
+        auto owned = std::make_unique<helix::test::WiredBackend<CapturingCfsBackend>>();
+        cfs = owned.get();
+        AmsState::instance().set_backend(std::move(owned));
+        REQUIRE(cfs->start().success());
+    }
+    ~ForkBoxFixture() override {
+        helix::ui::UpdateQueue::instance().drain();
+        AmsState::instance().set_backend(nullptr);
+    }
+
+    /// The reprint and restart gates and their answers queue work in turn.
+    static void settle() {
+        for (int i = 0; i < 8; ++i) {
+            helix::ui::UpdateQueue::instance().drain();
+        }
+    }
+
+    /// The print map lines a start sends.
+    std::vector<std::string> start(const std::set<int>& tools, const std::map<int, int>& remap) {
+        h.client.clear_gcode_script_history();
+        bool done = false;
+        PrintStartControllerTestAccess::send_preprint(
+            h.controller, tools, remap, [&] { done = true; }, [] {});
+        helix::ui::UpdateQueue::instance().drain();
+        CHECK(done);
+        return print_map_lines(h.client);
+    }
+
+    std::vector<std::string> reprint(const std::set<int>& tools) {
+        h.client.clear_gcode_script_history();
+        h.controller.initiate_reprint("part.gcode", "part.gcode", tools, [] {}, [] {});
+        settle();
+        return print_map_lines(h.client);
+    }
+
+    /// Everything a restart from the beginning of @p filename sends, one script a line.
+    std::string restart(const std::string& filename) {
+        MoonrakerAPI api{h.client, h.ps};
+        h.client.clear_gcode_script_history();
+        helix::ui::restart_print_from_beginning(&api, filename, "[test]", nullptr);
+        settle();
+        std::string sent;
+        for (const auto& script : h.client.gcode_script_history()) {
+            sent += script + "\n";
+        }
+        return sent;
+    }
+};
+
+/// A sliced file whose body names @p tools, using @p grams of each.
+std::string two_color_gcode(const std::string& tools, const std::string& grams) {
+    return "; filament_type = PLA;PLA\n; filament_colour = #FF0000;#00FF00\nG28\n" + tools +
+           "; filament used [g] = " + grams + "\n";
+}
+
+} // namespace
+
+// CFS refuses a bay past the attached units. A restore aimed at the second
+// unit's T2B is refused while the box reports one unit and goes out on the
+// frame that reports the second.
+TEST_CASE("remap restore: CFS retries when the box reports the refused bay's unit",
+          "[remap-restore][1684]") {
+    LVGLTestFixture fx;
+    ConfigDirGuard config_dir{"remap_retry_cfs"};
+    AmsState::instance().init_subjects(true);
+    auto owned = std::make_unique<helix::test::WiredBackend<CapturingCfsBackend>>();
+    auto* cfs = owned.get();
+    AmsState::instance().set_backend(std::move(owned));
+    REQUIRE(cfs->start().success());
+    Harness h;
+    h.set_klippy(KlippyState::READY);
+
+    cfs->fire_status(cfs_box_frame(1));
+    helix::ui::UpdateQueue::instance().drain();
+    REQUIRE(cfs->get_system_info().total_slots == 4);
+    REQUIRE_FALSE(cfs->can_set_tool_mapping(0, 5).success());
+
+    PrintStartControllerTestAccess::seed_saved_mapping(h.controller, {5});
+    PrintStartControllerTestAccess::restore(h.controller);
+    helix::ui::UpdateQueue::instance().drain();
+    REQUIRE(cfs->sent.empty());
+    REQUIRE_FALSE(pending_mapping().empty());
+
+    cfs->fire_status(cfs_box_frame(1));
+    helix::ui::UpdateQueue::instance().drain();
+    CHECK(cfs->sent.empty());
+
+    SECTION("the box reporting the second unit lands the replay") {
+        cfs->fire_status(cfs_box_frame(2));
+        helix::ui::UpdateQueue::instance().drain();
+        helix::ui::UpdateQueue::instance().drain();
+        CHECK(cfs->sent == std::vector<std::string>{"BOX_MODIFY_TN T1A=T2B"});
+    }
+
+    SECTION("a backend with no box frame yet replays nothing") {
+        // A rebuilt backend reads total_slots 0, where CFS accepts any
+        // encodable bay: T2B passes the predicate, but nothing has said the
+        // second unit exists.
+        auto fresh_owned = std::make_unique<helix::test::WiredBackend<CapturingCfsBackend>>();
+        auto* fresh = fresh_owned.get();
+        AmsState::instance().set_backend(std::move(fresh_owned));
+        REQUIRE(fresh->start().success());
+        REQUIRE(fresh->get_system_info().total_slots == 0);
+        REQUIRE(fresh->can_set_tool_mapping(0, 5).success());
+        Harness::ams_data_tick();
+        CHECK(fresh->sent.empty());
+
+        // The first frame shows one unit: still refused, still nothing sent.
+        fresh->fire_status(cfs_box_frame(1));
+        helix::ui::UpdateQueue::instance().drain();
+        CHECK(fresh->sent.empty());
+
+        fresh->fire_status(cfs_box_frame(2));
+        helix::ui::UpdateQueue::instance().drain();
+        helix::ui::UpdateQueue::instance().drain();
+        CHECK(fresh->sent == std::vector<std::string>{"BOX_MODIFY_TN T1A=T2B"});
+    }
+
+    AmsState::instance().set_backend(nullptr);
+}
+
+// The gate must not break the normal path
+
+// #1386: registration must not read the PREVIOUS job's terminal state.
+//
+// execute_print_start() registers the restore observer BEFORE start_now calls
+// begin_preparing(), and Moonraker leaves print_stats.state on the finished
+// job for the whole preparing window. The observer fires on attach, so the
+// old code saw the stale terminal value and reverted the remaps ~150ms after
+// sending them.
+
+TEST_CASE_METHOD(RemapFixture,
+                 "remap restore: latch arms when this job goes live, fires at its end",
+                 "[remap-restore][1386]") {
+    // Same stale-terminal registration as above: nothing may fire yet.
+    h.report("complete", "previous.gcode");
+    seed();
+    PrintStartControllerTestAccess::observe_for_restore(h.controller);
+    helix::ui::UpdateQueue::instance().drain();
+    REQUIRE(be.backend->calls.empty());
+
+    // start_now runs: the preparing window opens and the derived lifecycle
+    // becomes Preparing, which must ARM the latch rather than fire on the
+    // stale terminal wire state still sitting underneath it.
+    h.ps.print_state().begin_preparing(helix::PrintJobRef{"next.gcode", "", ""});
+    helix::ui::UpdateQueue::instance().drain();
+    REQUIRE(lv_subject_get_int(h.ps.print_state().get_print_lifecycle_subject()) ==
+            static_cast<int>(PrintState::Preparing));
+    CHECK(be.backend->calls.empty());
+
+    // The printer takes the job. The name lands while the wire is still
+    // terminal (Moonraker deltas), so the state flip below retires the
+    // preparing claim as Confirmed, exactly as a real start does.
+    h.report("complete", "next.gcode");
+    h.report("printing", "next.gcode");
+    CHECK(be.backend->calls.empty());
+
+    // ...and when THIS job ends, the restore finally goes out.
+    h.report("complete", "next.gcode");
+
+    REQUIRE(be.backend->calls.size() == 2);
+    CHECK(be.backend->calls[0].tool == 0);
+    CHECK(be.backend->calls[0].slot == 2);
+    CHECK(be.backend->calls[1].tool == 1);
+    CHECK(be.backend->calls[1].slot == 1);
+    CHECK(pending_mapping().empty());
+}
+
+// Firmware confirmation: the send is not the proof
+
+// Per-backend echo capability (#1270). Which backends can confirm at all was
+// established by reading firmware sources and probing hardware, not assumed:
+//   AFC  — per-lane `map` over the subscription
+//   HH   — whole ttg_map in get_status() (mmu.py)
+//   CFS  — box.map, measured on a live K2 (single-key delta, ~0.7s) — EXCEPT K1,
+//          where BOX_MODIFY_TN no-ops (#968) so no confirming frame ever arrives
+//   AD5X — zmod_ifs.py has no get_status at all; nothing to confirm against
+// A backend that wrongly claims support waits forever and strands the record.
+
+TEST_CASE("remap restore: echoing backends advertise confirmation support",
+          "[remap-restore][1270]") {
+    AmsBackendAfc afc{nullptr, nullptr};
+    CHECK(afc.reports_firmware_tool_mapping());
+
+    AmsBackendHappyHare hh{nullptr, nullptr};
+    CHECK(hh.reports_firmware_tool_mapping());
+
+    // AD5X IFS cannot: ZMOD publishes no status object for the mapping.
+    AmsBackendAd5xIfs ifs{nullptr, nullptr};
+    CHECK_FALSE(ifs.reports_firmware_tool_mapping());
+
+    // CFS confirms, except on K1 where BOX_MODIFY_TN no-ops.
+    helix::printer::AmsBackendCfs cfs{nullptr, nullptr};
+    CHECK(cfs.reports_firmware_tool_mapping()); // K2 default
+    CfsTestAccess::set_macro_variant_k1(cfs);
+    CHECK_FALSE(cfs.reports_firmware_tool_mapping());
+}
+
+// Spools latched on the bed refuse every print start in the API layer, so a
+// reprint stops before it prepares anything and the drying prompt explains why.
+TEST_CASE("reprint with spools latched on the bed never begins preparing",
+          "[print-start][spool-latch]") {
+    LVGLTestFixture fx;
+    Harness h;
+    h.ps.print_state().set_spool_latch(true);
+
+    bool errored = false;
+    bool started = false;
+    h.controller.initiate_reprint(
+        "part.gcode", "part.gcode", {}, [&] { started = true; }, [&] { errored = true; });
+
+    CHECK(errored);
+    CHECK_FALSE(started);
+    CHECK_FALSE(h.ps.print_state().has_preparing_job());
+    h.ps.print_state().set_spool_latch(false);
+}
+
+namespace {
+
+/// A revision 4 Fork box with boxes 1-3 on the bus and box 2 not answering.
+nlohmann::json fork_print_map_frame() {
+    nlohmann::json slots = nlohmann::json::array();
+    for (int i = 0; i < 12; ++i) {
+        slots.push_back({{"index", i},
+                         {"external", false},
+                         {"present", i < 4 || i >= 8},
+                         {"loaded", false},
+                         {"material", "PLA"},
+                         {"color", "#F2F2F2"}});
+    }
+    nlohmann::json box = {{"api_version", 1},
+                          {"api_revision", 4},
+                          {"driver_ready", true},
+                          {"loaded_slot", -1},
+                          {"slots", slots},
+                          {"boxes",
+                           {{{"address", 1}, {"online", true}},
+                            {{"address", 2}, {"online", false}},
+                            {{"address", 3}, {"online", true}}}}};
+    return {{"params", nlohmann::json::array({nlohmann::json{{"box", box}}, 0})}};
+}
+
+} // namespace
+
+TEST_CASE_METHOD(ForkBoxFixture,
+                 "pre-print send: a remap to a box that is not answering stops the print",
+                 "[print-start][print_map]") {
+    cfs->fire_status(fork_print_map_frame());
+    REQUIRE(cfs->requires_preprint_send());
+    h.client.clear_gcode_script_history();
+    std::vector<std::string> errors;
+    helix::ui::set_test_notification_error_hook(
+        [&errors](const std::string& m) { errors.push_back(m); });
+
+    bool done = false;
+    bool aborted = false;
+    const auto send = [&](const std::set<int>& tools, const std::map<int, int>& remap) {
+        PrintStartControllerTestAccess::send_preprint(
+            h.controller, tools, remap, [&] { done = true; }, [&] { aborted = true; });
+        helix::ui::UpdateQueue::instance().drain();
+    };
+
+    SECTION("a slot on the offline box") {
+        send({0, 1}, {{0, 5}});
+        CHECK(aborted);
+        CHECK_FALSE(done);
+        CHECK(print_map_lines(h.client).empty());
+        REQUIRE(errors.size() == 1);
+        CHECK(errors[0].find("Disconnected") != std::string::npos);
+    }
+
+    SECTION("a slot on a box that is answering") {
+        send({0, 1}, {{0, 9}});
+        CHECK(done);
+        CHECK_FALSE(aborted);
+        CHECK(errors.empty());
+        CHECK_FALSE(print_map_lines(h.client).empty());
+    }
+
+    SECTION("a file whose tools are unknown starts on a cleared map") {
+        send({}, {});
+        CHECK(done);
+        REQUIRE(h.client.gcode_script_history().size() == 1);
+        CHECK(h.client.gcode_script_history()[0] == "BOX_PRINT_MAP MAP=");
+    }
+
+    helix::ui::set_test_notification_error_hook(nullptr);
+}
+
+namespace {
+
+/// A revision 4 Fork box with one box on the bus and the external spool holder
+/// the firmware numbers past its last slot (4). @p external_engaged loads that
+/// holder, which is the external spool feeding the toolhead.
+nlohmann::json fork_external_frame(bool external_engaged, bool reports_external = true) {
+    nlohmann::json slots = nlohmann::json::array();
+    for (int i = 0; i < 4; ++i) {
+        slots.push_back({{"index", i},
+                         {"external", false},
+                         {"present", true},
+                         {"loaded", false},
+                         {"material", "PLA"},
+                         {"color", "#F2F2F2"}});
+    }
+    if (reports_external) {
+        slots.push_back({{"index", 4},
+                         {"external", true},
+                         {"present", external_engaged},
+                         {"loaded", external_engaged},
+                         {"material", ""},
+                         {"color", ""}});
+    }
+    nlohmann::json box = {{"api_version", 1},
+                          {"api_revision", 4},
+                          {"driver_ready", true},
+                          {"loaded_slot", external_engaged && reports_external ? 4 : -1},
+                          {"slots", slots}};
+    return {{"params", nlohmann::json::array({nlohmann::json{{"box", box}}, 0})}};
+}
+
+} // namespace
+
+// With the external spool engaged a single-tool print runs from it, and box.py
+// loads an unmapped T<n> from slot n, so every start path names the external
+// slot in its print map.
+TEST_CASE_METHOD(ForkBoxFixture, "an engaged external spool goes out in every start's print map",
+                 "[print-start][print_map][reprint][2295]") {
+    helix::PlantedGcode single("restart_ext_t0.gcode", "", two_color_gcode("T0\n", "1.50, 0.00"));
+
+    SECTION("engaged: start, reprint and restart map the tool onto slot 4") {
+        cfs->fire_status(fork_external_frame(true));
+        REQUIRE(AmsState::instance().any_bypass_active());
+        REQUIRE(cfs->print_map_reaches_external_spool());
+
+        CHECK(start({0}, {}) == std::vector<std::string>{"BOX_PRINT_MAP MAP=0:4"});
+        // The hidden card's colour-match seed is not the spool the print uses.
+        CHECK(start({0}, {{0, 2}}) == std::vector<std::string>{"BOX_PRINT_MAP MAP=0:4"});
+        CHECK(reprint({0}) == std::vector<std::string>{"BOX_PRINT_MAP MAP=0:4"});
+        CHECK(restart(single.name()).find("CANCEL_PRINT_BASE\nBOX_PRINT_MAP MAP=0:4\n") !=
+              std::string::npos);
+    }
+
+    SECTION("engaged, a multi-tool print keeps its lane map") {
+        cfs->fire_status(fork_external_frame(true));
+        CHECK(start({0, 1}, {{1, 3}}) == std::vector<std::string>{"BOX_PRINT_MAP MAP=0:0,1:3"});
+    }
+
+    SECTION("engaged, a restart of a file with no single readable tool sends only the clear") {
+        cfs->fire_status(fork_external_frame(true));
+        REQUIRE(cfs->is_bypass_active());
+        helix::PlantedGcode pair("restart_ext_t0t1.gcode", "",
+                                 two_color_gcode("T0\nT1\n", "1.50, 2.00"));
+        // The first is not on the printer: the read answers no tools.
+        for (const std::string& file : {std::string("not_planted.gcode"), pair.name()}) {
+            restart(file);
+            CHECK(print_map_lines(h.client) == std::vector<std::string>{"BOX_PRINT_MAP MAP="});
+        }
+    }
+
+    SECTION("not engaged: the lanes as before") {
+        cfs->fire_status(fork_external_frame(false));
+        REQUIRE_FALSE(AmsState::instance().any_bypass_active());
+        CHECK(start({0}, {}) == std::vector<std::string>{"BOX_PRINT_MAP MAP=0:0"});
+        CHECK(reprint({0}) == std::vector<std::string>{"BOX_PRINT_MAP MAP=0:0"});
+        CHECK(restart(single.name()).find("CANCEL_PRINT_BASE\nBOX_PRINT_MAP MAP=\n") !=
+              std::string::npos);
+    }
+
+    SECTION("a box reporting no external slot sends the lanes as before") {
+        cfs->fire_status(fork_external_frame(true, /*reports_external=*/false));
+        REQUIRE_FALSE(cfs->print_map_reaches_external_spool());
+        CHECK(start({0}, {}) == std::vector<std::string>{"BOX_PRINT_MAP MAP=0:0"});
+        CHECK(reprint({0}) == std::vector<std::string>{"BOX_PRINT_MAP MAP=0:0"});
+        CHECK(restart(single.name()).find("CANCEL_PRINT_BASE\nBOX_PRINT_MAP MAP=\n") !=
+              std::string::npos);
+    }
+}
+
+// The external spool is offered beside the lanes only where the print map can
+// name it, and a pick of it goes out as the box's external slot.
+TEST_CASE_METHOD(ForkBoxFixture,
+                 "the mapping offers the external spool only where the print map reaches it",
+                 "[print-start][print_map][2295]") {
+    const auto offers_external = [] {
+        const auto slots = AmsState::instance().collect_available_slots();
+        return std::count_if(slots.begin(), slots.end(),
+                             [](const helix::AvailableSlot& s) { return s.is_external_spool(); });
+    };
+
+    SECTION("a box reporting its external slot: one entry, and a pick of it is sent") {
+        cfs->fire_status(fork_external_frame(false));
+        CHECK(offers_external() == 1);
+
+        helix::ToolMapping t1;
+        t1.tool_index = 1;
+        t1.mapped_slot = helix::ui::kExternalSpoolSlot;
+        t1.mapped_backend = 0;
+        t1.user_picked = true;
+        helix::ToolMapping t0;
+        t0.tool_index = 0;
+        t0.mapped_slot = 0;
+        t0.mapped_backend = 0;
+        const auto remap = helix::FilamentMapper::identity_filtered_remap(
+            {t0, t1}, AmsState::instance().collect_firmware_routing());
+
+        CHECK(start({0, 1}, remap) == std::vector<std::string>{"BOX_PRINT_MAP MAP=0:0,1:4"});
+    }
+
+    SECTION("a box reporting none: no entry") {
+        cfs->fire_status(fork_external_frame(false, /*reports_external=*/false));
+        CHECK(offers_external() == 0);
+    }
+
+    SECTION("a stock box: no entry") {
+        cfs->fire_status(cfs_box_frame(1));
+        CHECK(offers_external() == 0);
+    }
+}
+
+namespace {
+
+/// A second filament system whose own bypass is engaged.
+class BypassedMockBackend : public AmsBackendMock {
+  public:
+    using AmsBackendMock::AmsBackendMock;
+    [[nodiscard]] bool is_bypass_active() const override {
+        return true;
+    }
+};
+
+} // namespace
+
+// The map goes to the primary backend, so only its own external spool decides:
+// another backend's bypass must not send the CFS's tools to its external holder.
+TEST_CASE_METHOD(ForkBoxFixture, "another backend's bypass leaves the print map on the lanes",
+                 "[print-start][print_map][reprint][multi_backend][2295]") {
+    cfs->fire_status(fork_external_frame(false));
+    REQUIRE(AmsState::instance().add_backend(std::make_unique<BypassedMockBackend>()) == 1);
+    REQUIRE(AmsState::instance().any_bypass_active());
+    REQUIRE_FALSE(cfs->is_bypass_active());
+    REQUIRE(cfs->print_map_reaches_external_spool());
+
+    SECTION("a start") {
+        CHECK(start({0}, {}) == std::vector<std::string>{"BOX_PRINT_MAP MAP=0:0"});
+    }
+
+    SECTION("a restart from the beginning") {
+        helix::PlantedGcode file("restart_mb_t0.gcode", "", two_color_gcode("T0\n", "1.50, 0.00"));
+        restart(file.name());
+        CHECK(print_map_lines(h.client) == std::vector<std::string>{"BOX_PRINT_MAP MAP="});
+    }
+}
+
+// The offered external spool is this backend's: another backend's bypass does
+// not make it read as feeding.
+TEST_CASE_METHOD(ForkBoxFixture, "another backend's bypass leaves the offered external spool empty",
+                 "[print-start][print_map][multi_backend][2295]") {
+    const auto external_empty = [] {
+        for (const auto& s : AmsState::instance().collect_available_slots()) {
+            if (s.is_external_spool()) {
+                return s.is_empty;
+            }
+        }
+        FAIL("no external spool offered");
+        return false;
+    };
+
+    SECTION("this backend's spool feeding") {
+        cfs->fire_status(fork_external_frame(true));
+        CHECK_FALSE(external_empty());
+    }
+
+    SECTION("this backend's firmware reads a spool in the holder") {
+        auto frame = fork_external_frame(false);
+        auto& ext = frame["params"][0]["box"]["slots"][4];
+        ext["present"] = true;
+        ext["material"] = "PETG";
+        ext["color"] = "#00FF00";
+        cfs->fire_status(frame);
+        CHECK_FALSE(external_empty());
+        for (const auto& s : AmsState::instance().collect_available_slots()) {
+            if (s.is_external_spool()) {
+                CHECK(s.material == "PETG");
+                CHECK(s.color_rgb == 0x00FF00u);
+            }
+        }
+    }
+
+    SECTION("only another backend's bypass") {
+        cfs->fire_status(fork_external_frame(false));
+        REQUIRE(AmsState::instance().add_backend(std::make_unique<BypassedMockBackend>()) == 1);
+        REQUIRE(AmsState::instance().any_bypass_active());
+        CHECK(external_empty());
+    }
+}

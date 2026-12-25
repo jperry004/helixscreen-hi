@@ -1,0 +1,181 @@
+// Copyright (C) 2025-2026 356C LLC
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#pragma once
+
+#include "ui_search_debounce.h"
+#include "ui_spool_wizard.h"
+#include "ui_spoolman_context_menu.h"
+#include "ui_spoolman_edit_modal.h"
+#include "ui_spoolman_list_view.h"
+
+#include "core/static_panel_registry.h"
+#include "core/subject.h"
+#include "overlay_base.h"
+#include "spool_source.h"
+#include "spoolman_types.h" // For SpoolInfo
+#include "subject_managed_panel.h"
+
+#include <memory>
+#include <string>
+#include <vector>
+
+/**
+ * @brief Panel display state for reactive visibility binding
+ */
+enum class SpoolmanPanelState : int32_t {
+    LOADING = 0, ///< Showing loading spinner
+    EMPTY = 1,   ///< Showing empty state (no spools)
+    SPOOLS = 2   ///< Showing spool list
+};
+
+/**
+ * @brief Filament tracking panel: the printer's spools, from Spoolman or the local registry
+ *
+ * Displays all spools of the printer's spool source (helix::ISpoolSource) with 3D visualization,
+ * weight tracking, and low-stock warnings. Allows setting active spool
+ * for filament usage tracking.
+ *
+ * Features:
+ * - Scrollable list of spools with 3D canvas visualization
+ * - Material, vendor, and weight display
+ * - Low-stock warning (< 100g remaining)
+ * - Click to set active spool
+ * - Refresh button to reload from server
+ *
+ * Capability-gated: Only accessible while spool_source_available=1
+ */
+class SpoolmanPanel : public OverlayBase {
+  public:
+    SpoolmanPanel();
+    ~SpoolmanPanel() override;
+
+    // OverlayBase interface
+    void init_subjects() override;
+    void deinit_subjects();
+    void register_callbacks() override;
+    lv_obj_t* create(lv_obj_t* parent) override;
+    const char* get_name() const override {
+        return "Spoolman";
+    }
+    const char* xml_component() const override {
+        return "spoolman_panel";
+    }
+    bool destroy_on_close() const override {
+        return true;
+    }
+
+    // Lifecycle hooks
+    void on_activate() override;
+    void on_deactivating(DeactivateReason reason) override;
+
+    // Public API
+    lv_obj_t* get_panel() const {
+        return overlay_root_;
+    }
+
+    /**
+     * @brief Refresh spool list from Spoolman server
+     *
+     * Fetches all spools via IMoonrakerAPI and updates the UI.
+     * Shows loading state during fetch, empty state if no spools.
+     */
+    void refresh_spools();
+
+    /// Open the lane editor's add form for a spool no lane holds, when the source adds
+    /// spools by hand and has no catalog wizard. False when the wizard is the way to add.
+    bool add_spool_by_hand();
+
+  private:
+    // UI Widget Pointers
+    lv_obj_t* spool_list_ = nullptr;
+
+    void on_ui_destroyed() override;
+
+    // State
+    std::shared_ptr<helix::ISpoolSource> source_;
+    std::vector<SpoolInfo> cached_spools_;
+    std::vector<SpoolInfo> filtered_spools_; ///< Filtered view of cached_spools_
+    int active_spool_id_ = -1;
+    std::string currency_; ///< Spoolman's currency code, for the spool menu's price line
+
+    std::string search_query_;
+    std::string selected_location_;           ///< Currently selected location filter ("" = All)
+    bool updating_location_dropdown_ = false; ///< Guard against dropdown event feedback loop
+    helix::ui::SearchDebounce search_debounce_;
+
+    // Virtualized List View
+    helix::ui::SpoolmanListView list_view_;
+    bool preserve_scroll_ = false; ///< Preserve scroll position on next populate
+
+    SubjectManager subjects_;              ///< RAII subject manager
+    helix::Subject panel_state_subject_{}; ///< Panel display state (loading/empty/spools)
+    helix::Subject header_title_subject_{};
+    /// 1 = the source can create spools (the add wizard), else the Add action is hidden.
+    helix::Subject can_add_subject_{};
+    /// 1 = the source has a server whose settings the header's cog opens.
+    helix::Subject has_server_subject_{};
+    /// 1 = the location filter is offered: at least one spool names a location.
+    helix::Subject location_filter_shown_subject_{};
+    char header_title_buf_[64];
+
+    // Private Methods
+    friend class SpoolmanPanelTestAccess;
+
+    [[nodiscard]] const SpoolInfo* find_cached_spool(int spool_id) const;
+
+    /// The source the printer's spools come from now; remembered for the actions that follow.
+    std::shared_ptr<helix::ISpoolSource> select_source();
+    /// The source of the rows on screen, whose ids a row's action acts on.
+    std::shared_ptr<helix::ISpoolSource> shown_source();
+    /// Read the spools. @p quiet keeps the list on screen while it reads, for a change the
+    /// source reports.
+    void load_spools(bool quiet);
+
+    void populate_spool_list();
+    void apply_filter();
+    void update_location_filter_dropdown();
+    std::vector<SpoolInfo> filter_by_location(const std::vector<SpoolInfo>& spools) const;
+    void update_active_indicators();
+    void show_loading_state();
+    void show_empty_state();
+    void show_spool_list();
+    void update_spool_count();
+
+    void handle_spool_clicked(lv_obj_t* row);
+    void handle_context_action(helix::ui::SpoolmanContextMenu::MenuAction action, int spool_id);
+    void set_active_spool(int spool_id);
+    void duplicate_spool(int spool_id);
+    void archive_spool(int spool_id);
+    void delete_spool(int spool_id);
+
+    /// "Display Name (#id)" for a confirm dialog, falling back to "Spool #id"
+    /// when the spool is no longer in the cache.
+    [[nodiscard]] std::string confirmation_spool_desc(int spool_id) const;
+
+    void show_edit_modal(int spool_id);
+#if HELIX_HAS_LABEL_PRINTER
+    void print_label_for_spool(int spool_id);
+#endif
+
+    helix::ui::SpoolmanContextMenu context_menu_;
+    helix::ui::SpoolEditModal edit_modal_;
+
+    // Label Printing
+
+    // Spool Wizard
+
+    // Virtualized list scroll handler
+    static void on_scroll(lv_event_t* e);
+};
+
+// Global Instance Accessors
+
+/**
+ * @brief Get global SpoolmanPanel instance
+ * @return Reference to the singleton panel
+ *
+ * Creates the instance on first call. Used by static callbacks.
+ */
+// Defined out of line: the ESP32 build, which excludes this panel, supplies its own.
+SpoolmanPanel& get_global_spoolman_panel();

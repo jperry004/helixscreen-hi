@@ -1,0 +1,19 @@
+<?xml version="1.0"?>
+<!-- Copyright (C) 2025-2026 356C LLC -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<component>
+  <!-- Print Cancel Confirmation Modal -->
+  <!-- Note: Backdrop is created programmatically by Modal class in C++ -->
+  <view name="print_cancel_confirm_modal"
+        extends="dialog_frame" title="Stop Print?" icon="alert_octagon" icon_variant="danger">
+    <!-- Warning message -->
+    <text_muted width="100%"
+                text="Are you sure you want to cancel this print? All progress will be lost." long_mode="wrap"
+                style_text_align="left"/>
+    <!-- Buttons are wired in PrintCancelModal::on_show() via wire_ok_button()/
+         wire_cancel_button(); no XML callback names to resolve. -->
+    <dialog_frame-footer>
+      <modal_button_row secondary_text="Keep Printing" primary_text="Stop" primary_variant="danger"/>
+    </dialog_frame-footer>
+  </view>
+</component>

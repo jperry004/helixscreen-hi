@@ -1,0 +1,245 @@
+// Copyright (C) 2025-2026 356C LLC
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// The thumbnail decisions every backend shares (thumbnail_rules.h), and the
+// writers that must apply them: nothing the cache names `.png` may hold
+// anything but PNG bytes.
+
+#include "../helix_test_fixture.h"
+#include "../lvgl_test_fixture.h"
+#include "../test_helpers/thumbnail_processor_test_access.h"
+#include "async_lifetime_guard.h"
+#include "core/update_queue.h"
+#include "http_request_epoch.h"
+#include "moonraker_api_mock.h"
+#include "moonraker_client_mock.h"
+#include "printer_state.h"
+#include "test_helpers/unique_temp_dir.h"
+#include "thumbnail_cache.h"
+#include "thumbnail_processor.h"
+#include "thumbnail_rules.h"
+
+#include <atomic>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iterator>
+#include <string>
+#include <sys/stat.h>
+#include <utime.h>
+#include <vector>
+
+#include "../catch_amalgamated.hpp"
+
+using helix::ImageFormat;
+
+namespace {
+
+std::vector<uint8_t> read_bytes(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
+}
+
+const char* kPngAsset = "assets/images/benchy_thumbnail_white.png";
+const char* kJpegAsset = "assets/test_timelapse/benchy_timelapse_20260310.thumb.jpg";
+
+std::vector<uint8_t> qoi_bytes() {
+    // "qoif", 1x1, RGBA, sRGB, one QOI_OP_RGBA pixel, then the end marker.
+    return {'q',  'o', 'i', 'f', 0, 0, 0, 1, 0, 0, 0, 1, 4, 0,
+            0xFF, 1,   2,   3,   4, 0, 0, 0, 0, 0, 0, 0, 1};
+}
+
+/// A scratch directory removed on scope exit.
+struct ScratchDir {
+    explicit ScratchDir(const std::string& prefix) : path(helix::test::unique_temp_dir(prefix)) {
+        std::filesystem::create_directories(path);
+    }
+    ~ScratchDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+    std::string path;
+};
+
+} // namespace
+
+TEST_CASE("is_complete_image wants the format's end marker", "[thumbnail][rules]") {
+    const auto png = read_bytes(kPngAsset);
+    const auto jpeg = read_bytes(kJpegAsset);
+    REQUIRE(png.size() > 64);
+    REQUIRE(jpeg.size() > 64);
+
+    CHECK(helix::is_complete_image(png));
+    CHECK(helix::is_complete_image(jpeg));
+
+    CHECK_FALSE(helix::is_complete_image({png.begin(), png.begin() + png.size() / 2}));
+    CHECK_FALSE(helix::is_complete_image({jpeg.begin(), jpeg.begin() + jpeg.size() / 2}));
+    // QOI is never decoded here, complete or not.
+    CHECK_FALSE(helix::is_complete_image(qoi_bytes()));
+}
+
+TEST_CASE("save_raw_png stores a JPEG thumbnail as a real PNG", "[thumbnail][rules][cache]") {
+    ThumbnailCache& cache = get_thumbnail_cache();
+    const std::string id = "rules_jpeg_" + helix::test::unique_suffix();
+
+    const std::string saved =
+        cache.save_raw_png(helix::ThumbnailSource::Moonraker, id, read_bytes(kJpegAsset));
+    REQUIRE_FALSE(saved.empty());
+    CHECK(helix::sniff_image_format(read_bytes(saved.substr(2))) == ImageFormat::Png);
+    cache.invalidate(id);
+
+    const std::string qoi_id = "rules_qoi_" + helix::test::unique_suffix();
+    CHECK(cache.save_raw_png(helix::ThumbnailSource::Moonraker, qoi_id, qoi_bytes()).empty());
+    CHECK_FALSE(std::filesystem::exists(cache.get_cache_path(qoi_id)));
+}
+
+// Cache keys and freshness
+
+// Cache behaviour the shared rules drive
+
+namespace {
+
+void set_mtime(const std::string& path, time_t epoch) {
+    const utimbuf times{epoch, epoch};
+    REQUIRE(::utime(path.c_str(), &times) == 0);
+}
+
+time_t mtime_of(const std::string& path) {
+    struct stat st {};
+    REQUIRE(::stat(path.c_str(), &st) == 0);
+    return st.st_mtime;
+}
+
+void settle_fetches(const std::function<bool()>& done) {
+    for (int i = 0; i < 20 && !done(); ++i) {
+        helix::ThumbnailProcessor::instance().wait_for_completion();
+        helix::ui::UpdateQueue::instance().drain();
+    }
+}
+
+} // namespace
+
+TEST_CASE_METHOD(LVGLTestFixture, "save_prescaled: a fresh .bin makes a rescan a no-op",
+                 "[thumbnail][rules][usb]") {
+    ThumbnailCache& cache = get_thumbnail_cache();
+    const std::string id = "/media/usb0/rescan_" + helix::test::unique_suffix() + ".gcode";
+    helix::ThumbnailTarget target;
+    target.width = 128;
+    target.height = 128;
+    const auto png = read_bytes(kPngAsset);
+
+    const std::string first =
+        cache.save_prescaled(helix::ThumbnailSource::Usb, id, png, target, 1000);
+    REQUIRE(first.size() > 4);
+    REQUIRE(first.compare(first.size() - 4, 4, ".bin") == 0);
+    const std::string bin = first.substr(2);
+    const std::string png_path =
+        cache.get_cache_path(helix::thumbnail_cache_id(helix::ThumbnailSource::Usb, id));
+    set_mtime(bin, 2000);
+    set_mtime(png_path, 2000);
+
+    // Unchanged stick file: neither the PNG nor the .bin is written again.
+    CHECK(cache.save_prescaled(helix::ThumbnailSource::Usb, id, png, target, 1000) == first);
+    CHECK(mtime_of(bin) == 2000);
+    CHECK(mtime_of(png_path) == 2000);
+
+    // A file edited since: both are rebuilt.
+    CHECK(cache.save_prescaled(helix::ThumbnailSource::Usb, id, png, target, 3000) == first);
+    CHECK(mtime_of(bin) != 2000);
+
+    cache.invalidate(helix::thumbnail_cache_id(helix::ThumbnailSource::Usb, id));
+}
+
+TEST_CASE_METHOD(LVGLTestFixture, "A full-PNG fetch honours source_modified",
+                 "[thumbnail][rules][freshness]") {
+    ThumbnailCache cache;
+    const std::string key = ".thumbs/fullpng_fresh_" + helix::test::unique_suffix() + ".png";
+    const std::string saved =
+        cache.save_raw_png(helix::ThumbnailSource::Moonraker, key, read_bytes(kPngAsset));
+    REQUIRE_FALSE(saved.empty());
+    set_mtime(saved.substr(2), 1000);
+
+    ThumbnailRequest req;
+    req.key = key;
+    req.format = ThumbnailRequest::ThumbnailFormat::FullPng;
+    std::atomic<uint32_t> gen{0};
+    helix::AsyncLifetimeGuard guard;
+
+    std::string delivered, error;
+    auto fetch = [&](time_t source_modified) {
+        delivered.clear();
+        error.clear();
+        req.source_modified = source_modified;
+        cache.fetch(
+            req, ThumbnailLoadContext::create(guard, &gen),
+            [&](const std::string& path, bool) { delivered = path; },
+            [&](const std::string& e) { error = e; });
+        helix::ui::UpdateQueue::instance().drain();
+    };
+
+    fetch(500); // cache newer than the source
+    CHECK(delivered == saved);
+
+    fetch(2000); // re-sliced since: the stale PNG is not served (no API to refetch)
+    CHECK(delivered.empty());
+    CHECK_FALSE(error.empty());
+    CHECK_FALSE(std::filesystem::exists(saved.substr(2)));
+}
+
+TEST_CASE_METHOD(LVGLTestFixture, "A refused thumbnail format is not downloaded again",
+                 "[thumbnail][rules][unsupported]") {
+    MoonrakerClientMock client(MoonrakerClientMock::PrinterType::VORON_24);
+    helix::PrinterState state;
+    state.init_subjects(false);
+    MoonrakerAPIMock api(client, state);
+    ThumbnailCache cache;
+
+    ScratchDir dir("rules_unsupported");
+    const std::string source = dir.path + "/thumb.qoi";
+    {
+        std::ofstream out(source, std::ios::binary);
+        const auto qoi = qoi_bytes();
+        out.write(reinterpret_cast<const char*>(qoi.data()),
+                  static_cast<std::streamsize>(qoi.size()));
+    }
+
+    ThumbnailRequest req;
+    req.key = source;
+    req.target.width = 96;
+    req.target.height = 96;
+    req.api = &api;
+    std::atomic<uint32_t> gen{0};
+    helix::AsyncLifetimeGuard guard;
+    bool done = false;
+    std::string delivered, error;
+    auto fetch = [&](time_t source_modified) {
+        done = false;
+        delivered.clear();
+        error.clear();
+        req.source_modified = source_modified;
+        cache.fetch(
+            req, ThumbnailLoadContext::create(guard, &gen),
+            [&](const std::string& path, bool) { delivered = path, done = true; },
+            [&](const std::string& e) { error = e, done = true; });
+        settle_fetches([&] { return done; });
+    };
+
+    fetch(0);
+    REQUIRE_FALSE(error.empty());
+
+    // The source turns decodable, but nothing has said the cached verdict is
+    // stale: the refusal stands and no download goes out.
+    std::filesystem::copy_file(kPngAsset, source,
+                               std::filesystem::copy_options::overwrite_existing);
+    fetch(0);
+    CHECK(delivered.empty());
+    CHECK_FALSE(error.empty());
+
+    // A source newer than the verdict is fetched again.
+    fetch(std::time(nullptr) + 3600);
+    CHECK(error.empty());
+    CHECK_FALSE(delivered.empty());
+
+    cache.invalidate(source);
+}

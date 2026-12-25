@@ -1,0 +1,325 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// multiACE's `ace` status object and gcode vocabulary, read by the pure
+// multiace_status module. Fixtures in tests/fixtures/multiace/ follow the
+// engine's get_status() shape (multiACE 1.27b, api_version 1).
+
+#include "multiace_status.h"
+#include "printer_discovery.h"
+
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "../catch_amalgamated.hpp"
+#include "hv/json.hpp"
+
+using namespace helix;
+using namespace helix::multiace;
+using json = nlohmann::json;
+
+namespace {
+
+std::string fixture_path(const std::string& name) {
+    std::string src = __FILE__;
+    auto pos = src.rfind("/tests/unit/");
+    const std::string root = pos != std::string::npos ? src.substr(0, pos) + "/" : "";
+    return root + "tests/fixtures/multiace/" + name;
+}
+
+json load_fixture(const std::string& name) {
+    std::ifstream f(fixture_path(name));
+    INFO("fixture missing or unreadable: " << fixture_path(name));
+    REQUIRE(f.is_open());
+    json j;
+    f >> j;
+    return j;
+}
+
+constexpr std::array<HeadFeed, kHeadCount> kAllAce{HeadFeed::ACE, HeadFeed::ACE, HeadFeed::ACE,
+                                                   HeadFeed::ACE};
+
+} // namespace
+
+TEST_CASE("the layout fixtures parse to their modes, units and heads", "[multiace]") {
+    const StatusDelta d = parse_ace_status(load_fixture("head_mode_4ace.json"));
+
+    CHECK(d.api_version == std::optional<int>{1});
+    CHECK(d.mode == std::optional<Mode>{Mode::HEAD});
+    CHECK(d.event_seq == std::optional<int64_t>{0});
+    REQUIRE(d.last_swap_result);
+    CHECK(d.last_swap_result->head == -1);
+    REQUIRE(d.ace_heads);
+    CHECK(*d.ace_heads == std::vector<int>{0, 1, 2, 3});
+    CHECK(d.quad_replenish == std::optional<bool>{false});
+    REQUIRE(d.spool_binding);
+    CHECK(d.spool_binding->empty());
+
+    REQUIRE(d.aces);
+    REQUIRE(d.aces->size() == 4);
+    const Unit& u0 = (*d.aces)[0];
+    CHECK(u0.idx == 0);
+    CHECK(u0.connected);
+    CHECK(u0.model == "ACE Pro");
+    CHECK(u0.humidity == std::optional<float>{31.5f});
+    CHECK_FALSE((*d.aces)[1].humidity);
+    REQUIRE(u0.bays.size() == 4);
+    CHECK(u0.bays[0].material == "PLA");
+    CHECK(u0.bays[0].brand == "Anycubic");
+    CHECK(u0.bays[0].sku == "AHPLRD-101");
+    CHECK(u0.bays[0].rfid == 2);
+    CHECK(u0.bays[0].color == std::optional<uint32_t>{0xFF0000});
+    CHECK(u0.bays[0].status == SlotStatus::AVAILABLE);
+    CHECK(u0.bays[2].status == SlotStatus::EMPTY);
+
+    CHECK(u0.dryer.supported);
+    CHECK_FALSE(u0.dryer.active);
+    CHECK(u0.dryer.min_temp_c == 35.0f);
+    CHECK(u0.dryer.max_temp_c == 55.0f);
+    const DryerInfo& drying = (*d.aces)[3].dryer;
+    CHECK(drying.active);
+    CHECK(drying.target_temp_c == 45.0f);
+    CHECK(drying.duration_min == 240);
+    CHECK(drying.remaining_min == 180);
+    CHECK(drying.current_temp_c == 25.0f);
+
+    // A head given null or left out is unloaded.
+    REQUIRE(d.head_source);
+    const auto& src = *d.head_source;
+    REQUIRE(src[0]);
+    CHECK(src[0]->ace == 0);
+    CHECK(src[0]->slot == 0);
+    CHECK(src[0]->type == "PLA");
+    CHECK(src[0]->brand == "Anycubic");
+    CHECK_FALSE(src[0]->load_failed);
+    CHECK_FALSE(src[1]);
+    REQUIRE(src[2]);
+    CHECK(src[2]->ace == 2);
+    CHECK(src[2]->slot == 3);
+    CHECK_FALSE(src[3]);
+
+    CHECK_FALSE(parse_ace_status(json{{"mode", "head"}}).head_source);
+    const StatusDelta empty = parse_ace_status(json{{"head_source", json::object()}});
+    REQUIRE(empty.head_source);
+    for (const auto& h : *empty.head_source) {
+        CHECK_FALSE(h);
+    }
+    const StatusDelta failed = parse_ace_status(
+        json{{"head_source", {{"1", {{"ace_index", 1}, {"slot", 2}, {"load_failed", true}}}}}});
+    REQUIRE((*failed.head_source)[1]);
+    CHECK((*failed.head_source)[1]->load_failed);
+
+    const StatusDelta multi = parse_ace_status(load_fixture("multi_mode_2ace.json"));
+    CHECK(multi.mode == std::optional<Mode>{Mode::MULTI});
+    CHECK(multi.aces->size() == 2);
+    CHECK((*multi.head_manual)[3]);
+
+    const StatusDelta feeders = parse_ace_status(load_fixture("head_mode_2ace_2feeder.json"));
+    CHECK(*feeders.head_feeder == std::array<bool, 4>{false, false, true, true});
+    CHECK(*feeders.head_ace == std::array<int, 4>{0, 1, 0, 0});
+
+    const StatusDelta normal = parse_ace_status(load_fixture("normal_mode.json"));
+    CHECK(normal.mode == std::optional<Mode>{Mode::NORMAL});
+    CHECK(normal.aces->empty());
+
+    const json frames = load_fixture("delta_swap_sequence.json");
+    REQUIRE(frames.is_array());
+    const StatusDelta done = parse_ace_status(frames[3]["ace"]);
+    CHECK(done.swap_in_progress == std::optional<bool>{false});
+    REQUIRE(done.last_swap_result);
+    CHECK(done.last_swap_result->head == 1);
+    CHECK(done.last_swap_result->status == "ok");
+    CHECK((*done.head_source)[1]->slot == 2);
+}
+
+TEST_CASE("colour hex empty is unknown, 000000 is black", "[multiace]") {
+    HeadSource src;
+    src.color_hex = "";
+    CHECK_FALSE(head_source_color(src));
+    src.color_hex = "000000";
+    CHECK(head_source_color(src) == std::optional<uint32_t>{0x000000});
+    src.color_hex = "00FF00";
+    CHECK(head_source_color(src) == std::optional<uint32_t>{0x00FF00});
+
+    SECTION("a bay's raw [0,0,0] is black only beside a material") {
+        const StatusDelta d = parse_ace_status(load_fixture("head_mode_4ace.json"));
+        const Unit& u = (*d.aces)[0];
+        CHECK_FALSE(u.bays[2].color); // empty bay, no material
+        CHECK(u.bays[3].color == std::optional<uint32_t>{0x000000});
+    }
+}
+
+TEST_CASE("bay status falls back to the gate flag", "[multiace]") {
+    const json ace = {{"aces",
+                       {{{"idx", 0},
+                         {"gate_status", {1, 0, -1, 1}},
+                         {"slots",
+                          {{{"index", 0}, {"status", "loading_weird"}},
+                           {{"index", 1}, {"status", ""}},
+                           {{"index", 2}, {"status", "???"}},
+                           {{"index", 3}, {"status", "runout"}}}}}}}};
+    const StatusDelta d = parse_ace_status(ace);
+    const auto& bays = (*d.aces)[0].bays;
+    REQUIRE(bays.size() == 4);
+    CHECK(bays[0].status == SlotStatus::AVAILABLE);
+    CHECK(bays[1].status == SlotStatus::EMPTY);
+    CHECK(bays[2].status == SlotStatus::UNKNOWN);
+    CHECK(bays[3].status == SlotStatus::EMPTY);
+}
+
+TEST_CASE("candidate bays per mode", "[multiace]") {
+    const std::array<int, 4> wiring{2, 0, 1, 3};
+
+    SECTION("head mode: the four bays of the wired unit") {
+        const auto bays = candidate_bays(Mode::HEAD, 0, wiring, kAllAce, 4);
+        CHECK(bays == std::vector<std::pair<int, int>>{{2, 0}, {2, 1}, {2, 2}, {2, 3}});
+        // Wired to a unit that is not connected: nothing.
+        CHECK(candidate_bays(Mode::HEAD, 3, wiring, kAllAce, 2).empty());
+    }
+    SECTION("multi mode: bay h of every unit") {
+        const auto bays = candidate_bays(Mode::MULTI, 1, wiring, kAllAce, 3);
+        CHECK(bays == std::vector<std::pair<int, int>>{{0, 1}, {1, 1}, {2, 1}});
+    }
+    SECTION("a feeder or manual head: none") {
+        std::array<HeadFeed, 4> feed = kAllAce;
+        feed[1] = HeadFeed::FEEDER;
+        feed[2] = HeadFeed::MANUAL;
+        CHECK(candidate_bays(Mode::HEAD, 1, wiring, feed, 4).empty());
+        CHECK(candidate_bays(Mode::MULTI, 2, wiring, feed, 4).empty());
+    }
+    SECTION("normal mode: none") {
+        CHECK(candidate_bays(Mode::NORMAL, 0, wiring, kAllAce, 4).empty());
+    }
+}
+
+TEST_CASE("event line parse", "[multiace]") {
+    std::ifstream f(fixture_path("events.txt"));
+    REQUIRE(f.is_open());
+    std::vector<Event> events;
+    for (std::string line; std::getline(f, line);) {
+        if (auto ev = parse_event_line(line)) {
+            events.push_back(*ev);
+        }
+    }
+    REQUIRE(events.size() == 5);
+    CHECK(events[0].name == "swap_imminent");
+    CHECK(events[0].fields.at("from_slot") == "0");
+    CHECK(events[0].seq == 1);
+    CHECK(events[2].name == "swap_done");
+    CHECK(events[2].seq == 3);
+    CHECK(events[3].name == "swap_failed");
+    CHECK(events[3].fields.at("status") == "load_failed");
+    CHECK(events[3].fields.at("head") == "2");
+    CHECK(events[4].fields.at("delta") == "4.2");
+
+    SECTION("malformed lines are rejected") {
+        CHECK_FALSE(parse_event_line("// ACE_LOAD_HEAD HEAD=1"));
+        CHECK_FALSE(parse_event_line("multiace_event"));
+        CHECK_FALSE(parse_event_line("multiace_event head=1 seq=2"));
+        CHECK_FALSE(parse_event_line("multiace_event swap_done head seq=2"));
+        CHECK_FALSE(parse_event_line("multiace_event swap_done =1 seq=2"));
+        CHECK_FALSE(parse_event_line("multiace_event swap_done head=1 seq=x"));
+        CHECK_FALSE(parse_event_line("!! multiace_event swap_done seq=2"));
+    }
+    SECTION("seq is optional") {
+        auto ev = parse_event_line("multiace_event airlog_chew head=0 delta=9 run=3");
+        REQUIRE(ev);
+        CHECK(ev->seq == -1);
+    }
+}
+
+TEST_CASE("multiace gcode spellings", "[multiace]") {
+    CHECK(load_gcode(1, std::nullopt) == "ACE_LOAD_HEAD HEAD=1");
+    CHECK(load_gcode(2, std::make_pair(1, 3)) == "ACE_LOAD_HEAD HEAD=2 ACE=1 SLOT=3");
+    CHECK(unload_gcode(3) == "ACE_UNLOAD_HEAD HEAD=3");
+    CHECK(unload_all_gcode() == "ACE_UNLOAD_ALL_HEADS");
+    CHECK(dry_gcode(2, 45, 240) == "ACE_DRY ACE=2 TEMP=45 DURATION=240");
+    CHECK(stop_dry_gcode(2) == "ACE_STOP_DRYING ACE=2");
+}
+
+TEST_CASE("the unit table drops an emptied place and keeps an unplugged unit", "[multiace]") {
+    json ace = load_fixture("head_mode_4ace.json");
+    auto& aces = ace["aces"];
+    // Place 2 emptied by the user; place 3 assigned but unplugged; place 4 a CFS.
+    aces[1] = {{"idx", 1},       {"connected", false}, {"unit_present", false},
+               {"unit_key", ""}, {"unit_name", ""},    {"slots", json::array()}};
+    aces[2] = {{"idx", 2},
+               {"connected", false},
+               {"unit_present", false},
+               {"unit_key", "port:platform-1.5:1.0"},
+               {"slots", json::array()}};
+    aces[3]["protocol"] = "cfs";
+    aces[3].erase("kind");
+    aces[0]["unit_name"] = "Silk";
+
+    const StatusDelta d = parse_ace_status(ace);
+    REQUIRE(d.aces);
+    REQUIRE(d.aces->size() == 3);
+    const auto& units = *d.aces;
+    CHECK(units[0].idx == 0);
+    CHECK(units[1].idx == 2);
+    CHECK_FALSE(units[1].connected);
+    CHECK(units[2].idx == 3);
+    CHECK(units[2].kind == "cfs"); // no kind of its own: the protocol names it
+
+    CHECK(unit_display_name(units[0]) == "Silk");
+    CHECK(unit_display_name(units[1]) == "MMU 3");
+    CHECK(unit_display_name(units[2]) == "MMU 4");
+}
+
+// Real-rig captures (#1660): three U1 rigs in multi mode, anonymized. The idle
+// fixtures are whole `ace` objects; the load and unload fixtures are delta
+// frames, the first one whole.
+
+TEST_CASE("each idle capture parses whole", "[multiace][capture]") {
+    struct Rig {
+        const char* fixture;
+        std::vector<int> places;
+        std::vector<std::string> kinds;
+        std::vector<std::string> names; // "" = not checked
+    };
+    const std::vector<Rig> rigs{
+        {"capture_run1_idle.json", {0, 1}, {"ace2k", "ace2k"}, {"", ""}},
+        // Place 2 is assigned but unplugged: listed, disconnected, with no kind.
+        // Unit 0 carries the user's own name; the rest are named by place.
+        {"capture_run2_idle.json",
+         {0, 1, 2, 3},
+         {"ace2k", "", "v1", "cfs"},
+         {"Upper", "", "MMU 3", "MMU 4"}},
+        {"capture_run3_idle.json", {0, 1}, {"ace2k", "v2"}, {"", ""}},
+    };
+    for (const Rig& rig : rigs) {
+        INFO(rig.fixture);
+        const StatusDelta d = parse_ace_status(load_fixture(rig.fixture));
+        CHECK(d.api_version == std::optional<int>{kApiVersion});
+        CHECK(d.mode == std::optional<Mode>{Mode::MULTI});
+        CHECK(*d.head_feeder == std::array<bool, 4>{});
+        CHECK(*d.head_manual == std::array<bool, 4>{});
+        REQUIRE(d.aces);
+        REQUIRE(d.aces->size() == rig.places.size());
+        for (size_t i = 0; i < rig.places.size(); ++i) {
+            const Unit& u = (*d.aces)[i];
+            CHECK(u.idx == rig.places[i]);
+            CHECK(u.kind == rig.kinds[i]);
+            CHECK(u.connected == !rig.kinds[i].empty());
+            CHECK(u.bays.size() == (rig.kinds[i].empty() ? 0u : 4u));
+            if (!rig.names[i].empty()) {
+                CHECK(unit_display_name(u) == rig.names[i]);
+            }
+            // A stock ACE 2 Pro (V1.1.31) answers "unknown" for loaded bays; the gate decides.
+            if (u.kind == "v2") {
+                for (const Bay& bay : u.bays) {
+                    INFO("bay " << bay.index);
+                    CHECK(bay.status == SlotStatus::AVAILABLE);
+                }
+            }
+        }
+    }
+
+    // The place, not the table position, numbers the unit.
+    const StatusDelta moved = parse_ace_status(
+        json{{"aces", json::array({json{{"idx", 0}, {"unit_place", 2}, {"connected", true}}})}});
+    REQUIRE(moved.aces);
+    CHECK(unit_display_name((*moved.aces)[0]) == "MMU 3");
+}

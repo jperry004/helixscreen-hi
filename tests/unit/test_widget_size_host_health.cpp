@@ -1,0 +1,387 @@
+// Copyright (C) 2025-2026 356C LLC
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+/**
+ * @file test_widget_size_host_health.cpp
+ * @brief The host_health widget's wiring of host_health_layout.h: block, texts and MCU rows per
+ *        rung, the status from the performance subjects, and the tap.
+ */
+
+#include "ui_overlay_performance.h"
+
+#include "../lvgl_ui_test_fixture.h"
+#include "../test_helpers/panel_widget_size_harness.h"
+#include "../test_helpers/performance_state_test_access.h"
+#include "../test_helpers/scoped_breakpoint.h"
+#include "app_globals.h"
+#include "core/update_queue.h"
+#include "panel_widget_manager.h"
+#include "performance_state.h"
+#include "printer_print_state.h"
+#include "printer_state.h"
+#include "src/ui/panel_widgets/host_health_widget.h"
+
+#include "../catch_amalgamated.hpp"
+
+using namespace helix;
+using helix::perf::McuStat;
+using helix::perf::PerformanceState;
+using helix::perf::PerformanceStateTestAccess;
+using helix::perf::PerfSample;
+
+namespace {
+
+struct HostHealthFixture : public LVGLUITestFixture {
+    HostHealthFixture() {
+        PerformanceState::instance().init_subjects();
+        PanelWidgetManager::instance().init_widget_subjects();
+        set_print_active(false);
+        feed(sample());
+    }
+    ~HostHealthFixture() override {
+        set_print_active(false);
+        drain();
+        PerformanceState::instance().deinit_subjects();
+    }
+
+    /// A calm host with two MCUs.
+    static PerfSample sample() {
+        PerfSample s;
+        s.host_cpu_pct = 42.0f;
+        s.host_cpu_temp_c = 61.4f;
+        s.host_mem_free_mb = 812;
+        s.host_mem_pct_used = 84.0f;
+        s.host_disk_total_mb = 30000;
+        s.host_disk_free_mb = 18841;
+        McuStat a;
+        a.name = "mcu";
+        a.load = 0.10f;
+        a.retransmits = 0;
+        McuStat b;
+        b.name = "mcu sb";
+        b.load = 0.20f;
+        b.retransmits = 0;
+        s.mcus = {a, b};
+        return s;
+    }
+
+    void feed(const PerfSample& s) {
+        PerformanceStateTestAccess::apply_sample(PerformanceState::instance(), s);
+        drain();
+    }
+    void set_print_active(bool on) {
+        lv_subject_set_int(state().print_state().get_print_active_subject(), on ? 1 : 0);
+        drain();
+    }
+    void drain() {
+        helix::ui::UpdateQueue::instance().drain_until_empty();
+    }
+};
+
+int subject_int(const char* name) {
+    lv_subject_t* subject = lv_xml_get_subject(nullptr, name);
+    REQUIRE(subject != nullptr);
+    return lv_subject_get_int(subject);
+}
+
+std::string subject_text(const char* name) {
+    lv_subject_t* subject = lv_xml_get_subject(nullptr, name);
+    REQUIRE(subject != nullptr);
+    return lv_subject_get_string(subject);
+}
+
+int rung_subject() {
+    return subject_int("host_health_rung");
+}
+
+lv_obj_t* part(PanelWidgetHarness<HostHealthWidget>& h, const char* name) {
+    lv_obj_t* obj = h.child(name);
+    REQUIRE(obj != nullptr);
+    return obj;
+}
+
+bool hidden(lv_obj_t* obj) {
+    return lv_obj_is_hidden(obj);
+}
+
+/// Whether an object draws: it and every ancestor up to the widget root is unhidden.
+bool shown(lv_obj_t* obj) {
+    for (lv_obj_t* o = obj; o != nullptr; o = lv_obj_get_parent(o)) {
+        if (hidden(o))
+            return false;
+    }
+    return true;
+}
+
+} // namespace
+
+TEST_CASE_METHOD(HostHealthFixture, "host_health: texts follow the rung and the readings",
+                 "[widget_size][host_health]") {
+    PanelWidgetHarness<HostHealthWidget> h(test_screen(), "host_health", state());
+
+    h.resize(1, 1, 55, 54);
+    CHECK(subject_text("host_health_glance_text") == "42%");
+
+    h.resize(1, 1, 114, 54);
+    CHECK(subject_text("host_health_cpu_text") == "42%");
+    CHECK(subject_text("host_health_temp_text") == "61\xc2\xb0"
+                                                   "C");
+
+    h.resize(1, 1, 55, 113);
+    CHECK(subject_text("host_health_mem_text") == "84%");
+
+    h.resize(1, 1, 114, 113);
+    CHECK(subject_text("host_health_detail_text") == "61\xc2\xb0"
+                                                     "C \xc2\xb7 84%");
+
+    h.resize(1, 1, 234, 232);
+    CHECK(subject_text("host_health_temp_text") == "61.4\xc2\xb0"
+                                                   "C");
+}
+
+TEST_CASE_METHOD(HostHealthFixture, "host_health: status and cause follow the performance subjects",
+                 "[widget_size][host_health]") {
+    PanelWidgetHarness<HostHealthWidget> h(test_screen(), "host_health", state());
+    h.resize(1, 1, 55, 54);
+    CHECK(subject_int("host_health_status") == 0);
+    CHECK(subject_int("host_health_cause") == 0);
+
+    PerfSample s = HostHealthFixture::sample();
+    s.host_cpu_pct = 75.0f;
+    feed(s);
+    CHECK(subject_int("host_health_status") == 1);
+    CHECK(subject_int("host_health_cause") == 1);
+
+    s.host_cpu_pct = 95.0f;
+    feed(s);
+    CHECK(subject_int("host_health_status") == 2);
+
+    // Temperature at 82 C is Danger and, with CPU still high, the earlier cause wins.
+    s.host_cpu_pct = 10.0f;
+    s.host_cpu_temp_c = 82.0f;
+    feed(s);
+    CHECK(subject_int("host_health_status") == 2);
+    CHECK(subject_int("host_health_cause") == 2);
+    CHECK(subject_text("host_health_glance_text") == "82\xc2\xb0");
+
+    // A throttle "now" bit is Danger; "since boot" alone is Warn.
+    s.host_cpu_temp_c = 50.0f;
+    s.host_throttle_bits = 0x50000;
+    s.host_throttle_text = "Under-voltage previously";
+    feed(s);
+    CHECK(subject_int("host_health_status") == 1);
+    CHECK(subject_int("host_health_cause") == 3);
+    CHECK(subject_int("host_health_throttle_status") == 1);
+    s.host_throttle_bits = 0x50005;
+    feed(s);
+    CHECK(subject_int("host_health_status") == 2);
+    CHECK(subject_int("host_health_throttle_status") == 2);
+    CHECK(subject_text("host_health_glance_text") == "!");
+
+    // Each reading keeps its own status whatever the cause is: the throttle flag wins the
+    // cause here, and the amber CPU and low disk still show their own colour.
+    s.host_cpu_pct = 75.0f;
+    s.host_disk_free_mb = 300;
+    s.host_throttle_bits = 0x5;
+    feed(s);
+    CHECK(subject_int("host_health_cause") == 3);
+    CHECK(subject_int("host_health_cpu_status") == 1);
+    CHECK(subject_int("host_health_disk_status") == 1);
+    CHECK(subject_int("host_health_temp_status") == 0);
+    CHECK(subject_int("host_health_throttle_status") == 2);
+    s.host_cpu_pct = 10.0f;
+    s.host_disk_free_mb = 18841;
+    feed(s);
+    CHECK(subject_int("host_health_cpu_status") == 0);
+    CHECK(subject_int("host_health_disk_status") == 0);
+
+    // Low disk is Warn.
+    s.host_throttle_bits = 0;
+    s.host_disk_free_mb = 300;
+    feed(s);
+    CHECK(subject_int("host_health_status") == 1);
+    CHECK(subject_int("host_health_cause") == 6);
+    CHECK(subject_text("host_health_glance_text") == "300M");
+
+    s.host_disk_free_mb = 18841;
+    feed(s);
+    CHECK(subject_int("host_health_status") == 0);
+}
+
+TEST_CASE_METHOD(HostHealthFixture, "host_health: an MCU load rise or a retransmit rise is judged",
+                 "[widget_size][host_health]") {
+    PanelWidgetHarness<HostHealthWidget> h(test_screen(), "host_health", state());
+    h.resize(1, 1, 55, 54);
+
+    PerfSample s = HostHealthFixture::sample();
+    s.mcus[1].load = 0.93f;
+    feed(s);
+    CHECK(subject_int("host_health_status") == 2);
+    CHECK(subject_int("host_health_cause") == 4);
+    CHECK(subject_text("host_health_glance_text") == "93%");
+
+    s.mcus[1].load = 0.20f;
+    feed(s);
+    CHECK(subject_int("host_health_status") == 0);
+
+    // A count higher than at the previous sample is a rise, and only for that sample.
+    s.mcus[0].retransmits = 5;
+    feed(s);
+    CHECK(subject_int("host_health_status") == 1);
+    CHECK(subject_int("host_health_cause") == 5);
+    feed(s);
+    CHECK(subject_int("host_health_status") == 0);
+    s.mcus[0].retransmits = 9;
+    feed(s);
+    CHECK(subject_int("host_health_status") == 1);
+    s.mcus[0].retransmits = 3;
+    feed(s);
+    CHECK(subject_int("host_health_status") == 0);
+}
+
+namespace {
+
+/// A source that records whether the disk is wanted and sends nothing.
+class WantSource : public perf::IPerformanceSource {
+  public:
+    void start() override {}
+    void stop() override {}
+    void set_callback(SampleCallback) override {}
+    void set_disk_wanted(bool wanted) override {
+        wanted_ = wanted;
+    }
+    bool wanted_ = false;
+};
+
+} // namespace
+
+TEST_CASE_METHOD(HostHealthFixture, "host_health: the disk is wanted only while a tile is attached",
+                 "[widget_size][host_health]") {
+    auto source = std::make_unique<WantSource>();
+    WantSource* probe = source.get();
+    PerformanceState::instance().set_source(std::move(source));
+    REQUIRE_FALSE(probe->wanted_);
+    {
+        PanelWidgetHarness<HostHealthWidget> h(test_screen(), "host_health", state());
+        CHECK(probe->wanted_);
+        {
+            PanelWidgetHarness<HostHealthWidget> second(test_screen(), "host_health", state());
+            CHECK(probe->wanted_);
+        }
+        CHECK(probe->wanted_); // the first tile still shows it
+    }
+    CHECK_FALSE(probe->wanted_);
+}
+
+TEST_CASE_METHOD(HostHealthFixture, "host_health: a source installed after a tile still hears it",
+                 "[widget_size][host_health]") {
+    PanelWidgetHarness<HostHealthWidget> h(test_screen(), "host_health", state());
+    auto source = std::make_unique<WantSource>();
+    WantSource* probe = source.get();
+    PerformanceState::instance().set_source(std::move(source));
+    CHECK(probe->wanted_);
+}
+
+TEST_CASE_METHOD(HostHealthFixture,
+                 "host_health: Wide swaps memory for the busiest MCU while printing",
+                 "[widget_size][host_health]") {
+    PanelWidgetHarness<HostHealthWidget> h(test_screen(), "host_health", state());
+    h.resize(1, 1, 234, 113);
+    REQUIRE(rung_subject() == static_cast<int>(SizeRung::Wide));
+    CHECK(shown(part(h, "host_health_wide_mem_row")));
+    CHECK_FALSE(shown(part(h, "host_health_wide_mcu_row")));
+
+    set_print_active(true);
+    CHECK(subject_int("host_health_show_mcu_row") == 1);
+    CHECK_FALSE(shown(part(h, "host_health_wide_mem_row")));
+    CHECK(shown(part(h, "host_health_wide_mcu_row")));
+    CHECK(subject_text("host_health_busiest_name") == "mcu sb");
+    CHECK(subject_int("host_health_busiest_load") == 20);
+    CHECK(subject_text("host_health_busiest_text") == "20%");
+
+    PerfSample s = HostHealthFixture::sample();
+    s.mcus[0].load = 0.55f;
+    s.mcus[0].retransmits = 14;
+    feed(s);
+    CHECK(subject_text("host_health_busiest_name") == "mcu");
+    CHECK(subject_text("host_health_busiest_text") == "55% \xc2\xb7 14 retx");
+
+    set_print_active(false);
+    CHECK(subject_int("host_health_show_mcu_row") == 0);
+    CHECK(shown(part(h, "host_health_wide_mem_row")));
+}
+
+TEST_CASE_METHOD(HostHealthFixture, "host_health: Full builds one row per MCU the box holds",
+                 "[widget_size][host_health]") {
+    PanelWidgetHarness<HostHealthWidget> h(test_screen(), "host_health", state());
+    lv_obj_t* list = part(h, "host_health_mcu_list");
+
+    h.resize(1, 1, 234, 113);
+    CHECK(lv_obj_get_child_count(list) == 0);
+
+    h.resize(1, 1, 234, 232);
+    REQUIRE(rung_subject() == static_cast<int>(SizeRung::Full));
+    CHECK(subject_int("host_health_mcu_rows") == 2);
+    REQUIRE(lv_obj_get_child_count(list) == 2);
+    lv_obj_t* name = lv_obj_find_by_name(lv_obj_get_child(list, 1), "host_health_mcu_name");
+    REQUIRE(name != nullptr);
+    CHECK(std::string(lv_label_get_text(name)) == "mcu sb");
+
+    // Leaving Full drops the rows, so no sparkline repaints for a block that is hidden.
+    h.resize(1, 1, 234, 113);
+    CHECK(lv_obj_get_child_count(list) == 0);
+
+    // A taller box builds no more rows than there are MCUs, and follows the MCU set.
+    h.resize(1, 1, 400, 460);
+    REQUIRE(rung_subject() == static_cast<int>(SizeRung::Full));
+    CHECK(subject_int("host_health_mcu_rows") == 2);
+    CHECK(lv_obj_get_child_count(list) == 2);
+
+    PerfSample s = HostHealthFixture::sample();
+    McuStat c;
+    c.name = "mcu zz";
+    c.load = 0.3f;
+    c.retransmits = 0;
+    s.mcus.push_back(c);
+    feed(s);
+    CHECK(lv_obj_get_child_count(list) == 3);
+}
+
+TEST_CASE_METHOD(HostHealthFixture,
+                 "host_health: Full's throttle and disk lines follow their readings",
+                 "[widget_size][host_health]") {
+    PanelWidgetHarness<HostHealthWidget> h(test_screen(), "host_health", state());
+    h.resize(1, 1, 234, 232);
+    lv_obj_t* line = part(h, "host_health_throttle");
+    lv_obj_t* disk = part(h, "host_health_full_disk");
+    CHECK_FALSE(shown(line));
+    CHECK(shown(disk));
+    CHECK(std::string(lv_label_get_text(disk)) == "18.4 GB free");
+
+    PerfSample s = HostHealthFixture::sample();
+    s.host_throttle_bits = 0x1;
+    s.host_throttle_text = "Under-voltage detected";
+    feed(s);
+    CHECK(shown(line));
+    CHECK(std::string(lv_label_get_text(line)) == "Under-voltage detected");
+
+    s.host_throttle_bits = 0;
+    s.host_disk_free_mb.reset();
+    s.host_disk_total_mb.reset();
+    feed(s);
+    CHECK_FALSE(shown(line));
+    CHECK_FALSE(shown(disk));
+}
+
+TEST_CASE_METHOD(HostHealthFixture, "host_health: a tap opens the Performance overlay",
+                 "[widget_size][host_health][actions]") {
+    PanelWidgetHarness<HostHealthWidget> h(test_screen(), "host_health", state());
+    h.resize(1, 1, 234, 232);
+    CHECK(helix::ui::UiOverlayPerformance::instance().root() == nullptr);
+
+    lv_obj_send_event(h.root(), LV_EVENT_CLICKED, nullptr);
+    process_lvgl(300);
+    lv_obj_t* overlay = helix::ui::UiOverlayPerformance::instance().root();
+    REQUIRE(overlay != nullptr);
+    CHECK_FALSE(lv_obj_is_hidden(overlay));
+}

@@ -1,0 +1,336 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+/**
+ * @file test_afc_canvas.cpp
+ * @brief An Elegoo CANVAS run by COSMOS's AFC fork: one AFC_canvas unit whose lanes
+ *        are published three times over (AFC_canvas_lane, and the AFC_lane and
+ *        AFC_stepper aliases), feeding a 4-way hub at the toolhead.
+ *
+ * tests/fixtures/afc_canvas_cc2.json is built from COSMOS's canvas.cfg and the fork's
+ * get_status() methods; its provenance block names each source.
+ */
+
+#include "../lvgl_test_fixture.h"
+#include "afc_status_parse.h"
+#include "ams_backend_afc.h"
+#include "ams_state.h"
+#include "ams_types.h"
+#include "core/update_queue.h"
+#include "display_numbering.h"
+#include "printer_discovery.h"
+#include "settings_manager.h"
+#include "test_helpers/afc_test_access.h"
+#include "test_helpers/afc_wire.h"
+
+#include <algorithm>
+#include <fstream>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "../catch_amalgamated.hpp"
+
+using namespace helix;
+
+namespace {
+
+nlohmann::json canvas_fixture() {
+    std::string src = __FILE__;
+    const auto pos = src.rfind("/tests/unit/");
+    const std::string dir = pos != std::string::npos ? src.substr(0, pos) + "/tests/fixtures/"
+                                                     : std::string("tests/fixtures/");
+    std::ifstream f(dir + "afc_canvas_cc2.json");
+    REQUIRE(f.is_open());
+    nlohmann::json j;
+    f >> j;
+    return j;
+}
+
+PrinterDiscovery discovered(const nlohmann::json& fixture) {
+    PrinterDiscovery hw;
+    hw.parse_objects(fixture["object_list"]);
+    return hw;
+}
+
+} // namespace
+
+namespace helix {
+
+class AfcCanvasHelper : public AmsBackendAfc {
+  public:
+    /// Four lanes into @p hubs (a Box Turtle's by default), before any status.
+    explicit AfcCanvasHelper(const std::vector<std::string>& hubs = {"Turtle_1"})
+        : AmsBackendAfc(nullptr, nullptr) {
+        const std::vector<std::string> lanes{"lane1", "lane2", "lane3", "lane4"};
+        set_discovered_lanes(lanes, hubs);
+        AfcTestAccess::initialize_slots(*this, lanes);
+        running_ = true;
+    }
+
+    explicit AfcCanvasHelper(const PrinterDiscovery& hw) : AmsBackendAfc(nullptr, nullptr) {
+        // As start() does: the discovered lanes become the slots before the first frame.
+        set_discovered_lanes(hw.afc_lane_names(), hw.afc_hub_names());
+        AfcTestAccess::initialize_slots(*this, hw.afc_lane_names());
+        running_ = true;
+    }
+    ~AfcCanvasHelper() override {
+        helix::ui::UpdateQueue::instance().drain();
+    }
+
+    std::vector<std::string> gcodes;
+    AmsError execute_gcode(const std::string& gcode) override {
+        gcodes.push_back(gcode);
+        return AmsErrorHelper::success();
+    }
+
+    void feed(const nlohmann::json& params) {
+        nlohmann::json notification;
+        notification["params"] = nlohmann::json::array({params, 0.0});
+        handle_status_update(notification);
+    }
+
+    /// The fixture's status, as Moonraker delivers it: only the subscribed objects.
+    void feed_fixture(const PrinterDiscovery& hw) {
+        const nlohmann::json status = canvas_fixture()["status"];
+        nlohmann::json frame = nlohmann::json::object();
+        const nlohmann::json subscribed = AmsBackendAfc::required_status_objects(hw);
+        for (const auto& [key, fields] : subscribed.items()) {
+            if (status.contains(key)) {
+                frame[key] = status[key];
+            }
+        }
+        feed(frame);
+    }
+
+    [[nodiscard]] size_t sent(std::string_view prefix) const {
+        return static_cast<size_t>(
+            std::count_if(gcodes.begin(), gcodes.end(),
+                          [prefix](const std::string& g) { return g.rfind(prefix, 0) == 0; }));
+    }
+
+    [[nodiscard]] const helix::printer::DeviceAction* action(const std::string& id) const {
+        actions_ = get_device_actions();
+        for (const auto& a : actions_) {
+            if (a.id == id) {
+                return &a;
+            }
+        }
+        return nullptr;
+    }
+
+  private:
+    mutable std::vector<helix::printer::DeviceAction> actions_;
+};
+
+} // namespace helix
+
+namespace {
+
+/// The objects COSMOS's boxturtle.cfg (meta-opencentauri/recipes-data/klipper-afc-addon/
+/// files/boxturtle.cfg) registers: its lanes are `AFC_stepper laneN`, with no AFC_lane twin.
+std::vector<std::string> box_turtle_objects() {
+    return {"AFC",
+            "AFC_extruder extruder",
+            "mcu Turtle_1",
+            "AFC_BoxTurtle Turtle_1",
+            "temperature_sensor Turtle_1",
+            "AFC_stepper lane1",
+            "tmc2209 AFC_stepper lane1",
+            "AFC_stepper lane2",
+            "tmc2209 AFC_stepper lane2",
+            "AFC_stepper lane3",
+            "tmc2209 AFC_stepper lane3",
+            "AFC_stepper lane4",
+            "tmc2209 AFC_stepper lane4",
+            "AFC_hub Turtle_1",
+            "AFC_led AFC_Indicator",
+            "AFC_buffer Turtle_1"};
+}
+
+/// The objects AFC-Klipper-Add-On's templates/AFC_Vivid_1.cfg registers: the drive and
+/// selector motors are AFC_stepper objects, the lanes AFC_lane.
+std::vector<std::string> vivid_objects() {
+    return {"AFC",
+            "AFC_vivid Vivid_1",
+            "AFC_stepper Vivid_1_drive",
+            "tmc2209 AFC_stepper Vivid_1_drive",
+            "AFC_stepper Vivid_1_selector",
+            "tmc2209 AFC_stepper Vivid_1_selector",
+            "AFC_lane lane1",
+            "AFC_lane lane2",
+            "AFC_lane lane3",
+            "AFC_lane lane4",
+            "AFC_hub Vivid_1",
+            "AFC_buffer Vivid_1_buffer",
+            "AFC_extruder extruder",
+            "AFC_led AFC_Indicator_1"};
+}
+
+/// Discovery over every unit's objects, each name once (units share AFC and the extruder).
+PrinterDiscovery discovered_rig(const std::vector<std::vector<std::string>>& units) {
+    nlohmann::json list = nlohmann::json::array();
+    std::vector<std::string> seen;
+    for (const auto& unit : units) {
+        for (const auto& name : unit) {
+            if (std::find(seen.begin(), seen.end(), name) == seen.end()) {
+                seen.push_back(name);
+                list.push_back(name);
+            }
+        }
+    }
+    PrinterDiscovery hw;
+    hw.parse_objects(list);
+    return hw;
+}
+
+std::vector<std::string> canvas_objects() {
+    return canvas_fixture()["object_list"].get<std::vector<std::string>>();
+}
+
+/// The lane-carrying keys (AFC_lane / AFC_stepper / a unit's lane class) the AFC
+/// subscription names, by the lane each one carries.
+std::vector<std::string> subscribed_lane_keys(const PrinterDiscovery& hw) {
+    const nlohmann::json objects = AmsBackendAfc::required_status_objects(hw);
+    std::vector<std::string> out;
+    for (const auto& [key, fields] : objects.items()) {
+        if (key.rfind("AFC_lane ", 0) == 0 || key.rfind("AFC_stepper ", 0) == 0 ||
+            afc::is_unit_lane_class_object(key)) {
+            out.push_back(key);
+        }
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("AFC discovery: each rig's lanes are counted and subscribed once",
+          "[afc][afc_canvas][printer_discovery]") {
+    const std::vector<std::string> canvas_lanes{"CANVAS_1", "CANVAS_2", "CANVAS_3", "CANVAS_4"};
+    const std::vector<std::string> turtle_lanes{"lane1", "lane2", "lane3", "lane4"};
+    const std::vector<std::string> canvas_keys{"AFC_lane CANVAS_1", "AFC_lane CANVAS_2",
+                                               "AFC_lane CANVAS_3", "AFC_lane CANVAS_4"};
+    const std::vector<std::string> turtle_keys{"AFC_stepper lane1", "AFC_stepper lane2",
+                                               "AFC_stepper lane3", "AFC_stepper lane4"};
+    auto both_lanes = canvas_lanes;
+    both_lanes.insert(both_lanes.end(), turtle_lanes.begin(), turtle_lanes.end());
+    auto both_keys = canvas_keys;
+    both_keys.insert(both_keys.end(), turtle_keys.begin(), turtle_keys.end());
+    struct Row {
+        const char* name;
+        std::vector<std::vector<std::string>> units;
+        std::vector<std::string> lanes;
+        std::vector<std::string> keys; ///< empty: not checked
+    };
+    const Row rows[] = {
+        {"CANVAS", {canvas_objects()}, canvas_lanes, canvas_keys},
+        {"Box Turtle", {box_turtle_objects()}, turtle_lanes, turtle_keys},
+        {"both", {box_turtle_objects(), canvas_objects()}, both_lanes, both_keys},
+        // A ViViD's drive and selector motors are AFC_stepper objects, not lanes.
+        {"ViViD", {vivid_objects()}, turtle_lanes, {}},
+    };
+    for (const Row& row : rows) {
+        INFO(row.name);
+        const auto hw = discovered_rig(row.units);
+        CHECK(hw.afc_lane_names() == row.lanes);
+        if (!row.keys.empty()) {
+            CHECK(subscribed_lane_keys(hw) == row.keys);
+        }
+    }
+
+    const auto canvas = discovered(canvas_fixture());
+    CHECK(canvas.afc_unit_object_names() == std::vector<std::string>{"AFC_canvas CANVAS_1"});
+    CHECK(canvas.afc_hub_names() == std::vector<std::string>{"toolhead_4way_hub"});
+    const nlohmann::json objects = AmsBackendAfc::required_status_objects(canvas);
+    CHECK(objects.contains("AFC_canvas CANVAS_1"));
+    CHECK(objects.contains("AFC_hub toolhead_4way_hub"));
+}
+
+TEST_CASE_METHOD(LVGLTestFixture, "CANVAS: no control sends calibration or a bowden it cannot hold",
+                 "[afc][afc_canvas]") {
+    const auto hw = discovered(canvas_fixture());
+    AfcCanvasHelper backend(hw);
+    backend.feed_fixture(hw);
+
+    // The hub sits 8 mm from the gears; the bowden slider starts at 100 mm. The row says
+    // why it cannot be set, and no length reaches the hub.
+    const auto* bowden = backend.action("bowden_length");
+    REQUIRE(bowden != nullptr);
+    CHECK_FALSE(bowden->enabled);
+    CHECK(bowden->disable_reason.find('8') != std::string::npos);
+    for (const float length : {100.0f, 450.0f}) {
+        CHECK_FALSE(backend.execute_device_action("bowden_length", std::any(length)));
+    }
+    CHECK(backend.sent("SET_BOWDEN_LENGTH") == 0);
+    // Its lanes have no espooler, so AFC registers no motor timer to reset.
+    CHECK(backend.action("reset_motor") == nullptr);
+    const auto* wizard = backend.action("calibration_wizard");
+    REQUIRE(wizard != nullptr);
+    CHECK_FALSE(wizard->enabled);
+    CHECK_FALSE(wizard->disable_reason.empty());
+}
+
+TEST_CASE_METHOD(LVGLTestFixture, "CANVAS: lanes are numbered 1-4 as the unit prints them",
+                 "[afc][afc_canvas][ams][lane-numbering]") {
+    struct DefaultReset {
+        ~DefaultReset() {
+            SettingsManager::instance().set_lane_numbering_default(false);
+        }
+    } reset;
+    auto& ams = AmsState::instance();
+    ams.init_subjects(false);
+
+    SECTION("a CANVAS counts from 1") {
+        helix::test::RegisteredAfc<> canvas(helix::test::afc_rig("canvas"));
+        ams.sync_from_backend();
+        CHECK(helix::ui::lane_number(0) == 1);
+    }
+    SECTION("a Box Turtle keeps AFC's count from 0") {
+        helix::test::RegisteredAfc<> turtle(helix::test::afc_rig("afc"));
+        ams.sync_from_backend();
+        CHECK(helix::ui::lane_number(0) == 0);
+    }
+}
+
+TEST_CASE_METHOD(LVGLTestFixture,
+                 "AFC: a bowden length is sent only for a hub that states a usable one",
+                 "[afc][afc_canvas][device_actions]") {
+    struct Row {
+        const char* name;
+        std::vector<std::string> hubs;
+        std::vector<std::pair<const char*, double>> stated;
+        const char* reason; ///< a part of the disable reason, or nullptr
+    };
+    const Row rows[] = {
+        {"nothing stated", {"Turtle_1"}, {}, nullptr},
+        {"below the slider's range", {"Turtle_1"}, {{"AFC_hub Turtle_1", 50.0}}, "50"},
+        // COSMOS can include canvas.cfg and boxturtle.cfg together: the slider shows the
+        // CANVAS hub at the toolhead, whatever the Box Turtle's hub reports after it.
+        {"the slider's hub is out of range, another is not",
+         {"toolhead_4way_hub", "Turtle_1"},
+         {{"AFC_hub toolhead_4way_hub", 8.0}, {"AFC_hub Turtle_1", 450.0}},
+         nullptr},
+    };
+    for (const Row& row : rows) {
+        INFO(row.name);
+        AfcCanvasHelper backend(row.hubs);
+        for (const auto& [hub, length] : row.stated) {
+            backend.feed({{hub, {{"state", false}, {"afc_bowden_length", length}}}});
+        }
+        const auto* bowden = backend.action("bowden_length");
+        REQUIRE(bowden != nullptr);
+        CHECK_FALSE(bowden->enabled);
+        if (row.reason) {
+            CHECK(bowden->disable_reason.find(row.reason) != std::string::npos);
+        }
+        CHECK_FALSE(backend.execute_device_action("bowden_length", std::any(450.0f)));
+        CHECK(backend.sent("SET_BOWDEN_LENGTH") == 0);
+    }
+
+    // Once the hub states it, the slider sets it.
+    AfcCanvasHelper backend;
+    backend.feed({{"AFC_hub Turtle_1", {{"state", false}, {"afc_bowden_length", 1285.0}}}});
+    REQUIRE(backend.action("bowden_length")->enabled);
+    CHECK(backend.execute_device_action("bowden_length", std::any(1300.0f)));
+    CHECK(backend.sent("SET_BOWDEN_LENGTH HUB=Turtle_1 LENGTH=1300") == 1);
+}

@@ -1,0 +1,99 @@
+diff --git a/Makefile b/Makefile
+index 9bb36a7..63130df 100644
+--- a/Makefile
++++ b/Makefile
+@@ -149,6 +149,9 @@ prepare:
+ 
+ libhv:
+ 	$(MKDIR) lib
++ifdef LIBHV_TARGET_TYPE
++	$(MAKEF) TARGET=$@ TARGET_TYPE="$(LIBHV_TARGET_TYPE)" SRCDIRS="$(LIBHV_SRCDIRS)"
++else
+ ifeq ($(BUILD_SHARED), yes)
+ ifeq ($(BUILD_STATIC), yes)
+ 	$(MAKEF) TARGET=$@ TARGET_TYPE="SHARED|STATIC" SRCDIRS="$(LIBHV_SRCDIRS)"
+@@ -159,6 +162,7 @@ else
+ ifeq ($(BUILD_STATIC), yes)
+ 	$(MAKEF) TARGET=$@ TARGET_TYPE="STATIC" SRCDIRS="$(LIBHV_SRCDIRS)"
+ endif
++endif
+ endif
+ 	$(MKDIR) include/hv
+ 	$(CP) $(LIBHV_HEADERS) include/hv
+diff --git a/Makefile.in b/Makefile.in
+index ca33d32..4caedbc 100644
+--- a/Makefile.in
++++ b/Makefile.in
+@@ -112,7 +112,9 @@ else
+ endif
+ 
+ INCDIR = include
+-LIBDIR = lib
++# LIBDIR is where the linked archive/shared lib lands. Overridable so per-arch
++# out-of-tree builds (see OBJDIR) can keep their libhv.a from colliding.
++LIBDIR ?= lib
+ SRCDIR = src
+ BINDIR = bin
+ DEPDIR = 3rd
+@@ -140,10 +142,15 @@ ifeq ($(filter yes,$(WITH_LUA) $(WITH_JS)),)
+ override SRCS := $(filter-out %/HttpScriptHandler.cpp HttpScriptHandler.cpp, $(SRCS))
+ endif
+ endif
++# OBJDIR lets downstream build systems compile objects (and the archive) out of
++# tree so that multiple architectures (native x86_64 vs cross aarch64/arm/mips)
++# never clobber each other's .o or libhv.a. Defaults to "." so behavior is
++# unchanged when not overridden.
++OBJDIR ?= .
+ # OBJS += $(patsubst %.c, %.o, $(SRCS))
+ # OBJS += $(patsubst %.cc, %.o, $(SRCS))
+ # OBJS += $(patsubst %.cpp, %.o, $(SRCS))
+-OBJS := $(addsuffix .o, $(basename $(SRCS)))
++OBJS := $(addprefix $(OBJDIR)/, $(addsuffix .o, $(basename $(SRCS))))
+ DEPS := $(OBJS:.o=.d)
+ 
+ INSTALLED_INCS=$(addprefix $(PREFIX)/$(INCDIR)/, $(shell ls $(INCDIR)))
+@@ -242,7 +249,9 @@ endif
+ 
+ ifeq ($(WITH_OPENSSL), yes)
+ 	CPPFLAGS += -DWITH_OPENSSL
+-	LDFLAGS += -lssl -lcrypto
++	# Libraries OpenSSL support links; a caller may name static archives or other paths.
++	OPENSSL_LIBS ?= -lssl -lcrypto
++	LDFLAGS += $(OPENSSL_LIBS)
+ else
+ ifeq ($(WITH_GNUTLS), yes)
+ 	CPPFLAGS += -DWITH_GNUTLS
+@@ -333,7 +342,22 @@ default: all
+ all: prepare $(TARGET)
+ 
+ prepare:
+-	$(MKDIR) $(BINDIR) $(LIBDIR)
++	$(MKDIR) $(BINDIR) $(LIBDIR) $(OBJDIR)
++
++# Explicit out-of-tree compile rules. When OBJDIR != ".", the object paths are
++# prefixed (e.g. build/libhv-objs/base/hsocket.o) and no longer match GNU make's
++# built-in implicit %.o:%.c rule, so we mirror it here. Each rule creates the
++# object's destination directory first. These mirror the flags the implicit
++# rules used ($(CPPFLAGS) $(CFLAGS)/$(CXXFLAGS) -c).
++$(OBJDIR)/%.o: %.c
++	@$(MKDIR) $(dir $@)
++	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
++$(OBJDIR)/%.o: %.cc
++	@$(MKDIR) $(dir $@)
++	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
++$(OBJDIR)/%.o: %.cpp
++	@$(MKDIR) $(dir $@)
++	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
+ 
+ $(TARGET): $(OBJS)
+ ifneq ($(findstring SHARED, $(TARGET_TYPE)), )
+@@ -362,6 +386,9 @@ endif
+ 
+ clean:
+ 	$(RM) $(OBJS) $(DEPS)
++ifneq ($(OBJDIR), .)
++	$(RM) $(OBJDIR)
++endif
+ 	#$(RM) $(LIBDIR)
+ 	#$(RM) $(BINDIR)
+ 

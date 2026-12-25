@@ -1,0 +1,309 @@
+// Copyright (C) 2025-2026 356C LLC
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Tests helix::timezone_env — the TZDIR fallback that lets the app apply
+// IANA timezones on devices that ship without /usr/share/zoneinfo/ (notably
+// Elegoo Centauri Carbon running OpenCentauri COSMOS).
+
+#include "test_helpers/scoped_env.h"
+#include "test_helpers/unique_temp_dir.h"
+#include "timezone_env.h"
+
+#include <cstdlib>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <sys/stat.h>
+
+#include "../catch_amalgamated.hpp"
+
+namespace fs = std::filesystem;
+
+namespace {
+
+// Copy a single /usr/share/zoneinfo/<zone> TZif file into dest/<zone>.
+// Test requires the host (dev box / CI) to have glibc tzdata installed.
+void stage_zone(const fs::path& dest_root, const std::string& zone) {
+    fs::path src = fs::path("/usr/share/zoneinfo") / zone;
+    fs::path dst = dest_root / zone;
+    REQUIRE(fs::exists(src));
+    fs::create_directories(dst.parent_path());
+    fs::copy_file(src, dst, fs::copy_options::overwrite_existing);
+}
+
+// Build a temp zoneinfo dir containing exactly UTC + America/New_York.
+fs::path make_temp_zoneinfo() {
+    fs::path root = helix::test::unique_temp_dir("helix_tz_test");
+    fs::create_directories(root);
+    stage_zone(root, "UTC");
+    stage_zone(root, "America/New_York");
+    return root;
+}
+
+// Snapshot/restore TZ + TZDIR + working directory across tests. The fallback
+// inspects getcwd() when building the bundled path.
+struct TimezoneScope {
+    // Declared first so it is destroyed last: the probe state is reset only
+    // after TZ and TZDIR are back to their original values.
+    struct ProbeReset {
+        ~ProbeReset() {
+            ::tzset();
+            helix::timezone_env::reset_probe_state();
+        }
+    } probe_reset;
+    helix::ScopedEnv tz{"TZ"};
+    helix::ScopedEnv tzdir{"TZDIR"};
+    fs::path saved_cwd = fs::current_path();
+
+    ~TimezoneScope() {
+        fs::current_path(saved_cwd);
+    }
+};
+
+} // namespace
+
+TEST_CASE("timezone_env: without system zoneinfo the bundled tree serves the zone",
+          "[timezone_env][2003]") {
+    TimezoneScope guard;
+    helix::timezone_env::reset_probe_state();
+
+    fs::path temp = make_temp_zoneinfo();
+    fs::path fake_root = temp.parent_path() / ("helix_tz_root_" + temp.filename().string());
+    fs::create_directories(fake_root);
+    fs::current_path(fake_root);
+    fs::create_directory_symlink(temp, fake_root / "bundled_zi");
+    // configure_tzdir() uses getcwd(), which resolves symlinks.
+    const fs::path bundled = fs::canonical(fake_root) / "bundled_zi";
+
+    const char* result =
+        helix::timezone_env::configure_tzdir("/nonexistent/helix/zoneinfo/UTC", "bundled_zi");
+    REQUIRE(result != nullptr);
+    CHECK(std::string(result) == bundled.string());
+    const char* tzdir_env = ::getenv("TZDIR");
+    REQUIRE(tzdir_env != nullptr);
+    CHECK(std::string(tzdir_env) == bundled.string());
+
+    helix::timezone_env::apply("America/New_York");
+    const char* tz = ::getenv("TZ");
+    REQUIRE(tz != nullptr);
+    CHECK(std::string(tz) == (bundled / "America/New_York").string());
+
+    // 2026-06-15 12:00:00 UTC is 08:00 EDT.
+    std::tm utc_tm{};
+    utc_tm.tm_year = 2026 - 1900;
+    utc_tm.tm_mon = 5;
+    utc_tm.tm_mday = 15;
+    utc_tm.tm_hour = 12;
+    const std::time_t epoch = ::timegm(&utc_tm);
+    std::tm local_tm{};
+    REQUIRE(::localtime_r(&epoch, &local_tm) != nullptr);
+    CHECK(local_tm.tm_hour == 8);
+    CHECK(local_tm.tm_mday == 15);
+
+    // musl never reads TZDIR: with it gone the zone still resolves.
+    ::unsetenv("TZDIR");
+    ::tzset();
+    REQUIRE(::localtime_r(&epoch, &local_tm) != nullptr);
+    CHECK(local_tm.tm_hour == 8);
+
+    helix::timezone_env::apply("UTC");
+    REQUIRE(::localtime_r(&epoch, &local_tm) != nullptr);
+    CHECK(local_tm.tm_hour == 12);
+
+    fs::remove_all(temp);
+    fs::remove_all(fake_root);
+}
+
+TEST_CASE("timezone_env: posix_offsets reads January and July offsets from a POSIX rule",
+          "[timezone_env]") {
+    using helix::timezone_env::posix_offsets;
+    struct Row {
+        const char* rule;
+        int jan;
+        int jul;
+    };
+    const Row rows[] = {
+        {"UTC0", 0, 0},
+        {"JST-9", 540, 540},
+        {"<+0545>-5:45", 345, 345},
+        {"<-03>3", -180, -180},
+        {"EST5EDT,M3.2.0,M11.1.0", -300, -240},
+        {"NST3:30NDT,M3.2.0,M11.1.0", -210, -150},
+        {"GMT0BST,M3.5.0/1,M10.5.0", 0, 60},
+        // Southern summer time is in January.
+        {"AEST-10AEDT,M10.1.0,M4.1.0/3", 660, 600},
+        {"<-04>4<-03>,M9.1.6/24,M4.1.6/24", -180, -240},
+        // An explicit DST offset is used as written.
+        {"AAA5BBB3,M3.2.0,M11.1.0", -300, -180},
+    };
+    int jan = 999;
+    int jul = 999;
+    for (const Row& row : rows) {
+        INFO(row.rule);
+        REQUIRE(posix_offsets(row.rule, jan, jul));
+        CHECK(jan == row.jan);
+        CHECK(jul == row.jul);
+    }
+    for (const char* bad : {static_cast<const char*>(nullptr), "", "EST", "E5", "<-03",
+                            "EST5EDT,J60,J300", "EST5EDT,M3.2.0", "EST5x"}) {
+        INFO((bad ? bad : "null"));
+        CHECK_FALSE(posix_offsets(bad, jan, jul));
+    }
+}
+
+TEST_CASE("timezone_env: the Android device zone counts as a known system zone", "[timezone_env]") {
+    using helix::timezone_env::host_zone_known;
+    CHECK(host_zone_known(nullptr, false, "America/New_York"));
+    // bionic treats three characters or fewer as no zone and falls back to GMT.
+    CHECK_FALSE(host_zone_known(nullptr, false, "GMT"));
+    CHECK_FALSE(host_zone_known(nullptr, false, ""));
+    CHECK_FALSE(host_zone_known(nullptr, false, nullptr));
+    CHECK_FALSE(host_zone_known("", false, nullptr));
+    CHECK(host_zone_known("EST5EDT", false, nullptr));
+    CHECK(host_zone_known(nullptr, true, nullptr));
+}
+
+// The host's POSIX TZ string, read from a TZif file's footer
+
+namespace {
+
+std::string read_tzif_fixture(const char* name) {
+    std::string dir = __FILE__;
+    const auto pos = dir.rfind("/tests/unit/");
+    dir = pos != std::string::npos ? dir.substr(0, pos) + "/tests/fixtures/tzif/"
+                                   : "tests/fixtures/tzif/";
+    std::ifstream f(dir + name, std::ios::binary);
+    REQUIRE(f.is_open());
+    return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+}
+
+} // namespace
+
+TEST_CASE("tzif footer: plausible means 1-63 printable characters with no space ; \" or backslash",
+          "[timezone_env][tzif]") {
+    using helix::timezone_env::plausible_posix_tz;
+    CHECK(plausible_posix_tz("UTC0"));
+    CHECK(plausible_posix_tz("<+0330>-3:30"));
+    CHECK(plausible_posix_tz(std::string(63, 'A')));
+    CHECK_FALSE(plausible_posix_tz(""));
+    CHECK_FALSE(plausible_posix_tz(std::string(64, 'A')));
+    CHECK_FALSE(plausible_posix_tz("EST 5"));
+    CHECK_FALSE(plausible_posix_tz("EST5;"));
+    CHECK_FALSE(plausible_posix_tz("EST\"5"));
+    CHECK_FALSE(plausible_posix_tz("EST\\5"));
+    CHECK_FALSE(plausible_posix_tz(std::string("EST\x01") + "5"));
+    CHECK_FALSE(plausible_posix_tz("EST\xC3\xA9"
+                                   "5"));
+}
+
+TEST_CASE("system zone rule: the inherited TZ decides, a zone name through its zone file",
+          "[timezone_env][tzif]") {
+    using helix::timezone_env::system_posix_tz;
+    const fs::path dir = helix::test::unique_temp_dir("helix_tzif_sys");
+    fs::create_directories(dir / "zoneinfo" / "America");
+    const auto stage = [&](const char* fixture, const fs::path& to) {
+        std::ofstream out(to, std::ios::binary);
+        const std::string bytes = read_tzif_fixture(fixture);
+        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    };
+    // The host's own zone is UTC; the zoneinfo tree holds UTC and New York, and a lone
+    // file holds New York: a lookup that fell back to the host file would answer UTC0.
+    const fs::path localtime = dir / "localtime";
+    stage("utc.tzif", localtime);
+    stage("utc.tzif", dir / "zoneinfo" / "UTC");
+    stage("new_york.tzif", dir / "zoneinfo" / "America" / "New_York");
+    stage("new_york.tzif", dir / "elsewhere.tzif");
+    const std::string zones = (dir / "zoneinfo").string();
+    const auto rule = [&](const char* tz) {
+        return system_posix_tz(tz, localtime.c_str(), zones.c_str());
+    };
+    const char* host = "UTC0";
+    const char* new_york = "EST5EDT,M3.2.0,M11.1.0";
+
+    CHECK(helix::timezone_env::tzif_posix_footer(read_tzif_fixture("new_york.tzif")) == new_york);
+    CHECK(helix::timezone_env::host_posix_tz(localtime.c_str()) == host);
+
+    // A rule is itself.
+    CHECK(rule("CET-1CEST,M3.5.0,M10.5.0/3") == "CET-1CEST,M3.5.0,M10.5.0/3");
+    CHECK(rule("<+0330>-3:30") == "<+0330>-3:30");
+    // A zone name, with or without ':', reads its zone file, not the host's.
+    CHECK(rule("America/New_York") == new_york);
+    CHECK(rule(":America/New_York") == new_york);
+    CHECK(rule((":" + (dir / "elsewhere.tzif").string()).c_str()) == new_york);
+    CHECK(rule((dir / "elsewhere.tzif").c_str()) == new_york);
+    // A rule posix_offsets() does not read, and no zone file of that name: unchanged.
+    CHECK(rule("EST5EDT,J60,J300") == "EST5EDT,J60,J300");
+    CHECK(rule("CET-1CEST") == "CET-1CEST");
+    // Nothing usable: the host file decides.
+    CHECK(rule(nullptr) == host);
+    CHECK(rule("") == host);
+    CHECK(rule("2") == host);
+    CHECK(rule("has space5") == host);
+    CHECK(rule("Nowhere/Zone") == host);
+    CHECK(rule("../elsewhere.tzif") == host);
+    CHECK(rule(":../elsewhere.tzif") == host);
+    CHECK(rule(":2") == host);
+    CHECK_FALSE(system_posix_tz(nullptr, (dir / "missing").c_str(), zones.c_str()));
+    fs::remove_all(dir);
+}
+
+TEST_CASE("timezone_env: posix_local_to_utc places a wall-clock time by a POSIX rule",
+          "[timezone_env][posix_local]") {
+    using helix::timezone_env::posix_local_to_utc;
+    const char* ny = "EST5EDT,M3.2.0,M11.1.0";
+    const char* syd = "AEST-10AEDT,M10.1.0,M4.1.0/3";
+    const char* berlin = "CET-1CEST,M3.5.0,M10.5.0/3";
+    const char* seconds = "TST0TDT,M3.5.0/1:00:30,M10.5.0";
+    const char* nuuk = "<-02>2<-01>,M3.5.0/-1,M10.5.0/0";
+    struct Row {
+        const char* rule;
+        int y, mo, d, h, mi, s;
+        long long epoch;
+    };
+    const Row rows[] = {
+        {"UTC0", 2026, 1, 15, 12, 0, 0, 1768478400},
+        {"JST-9", 2026, 1, 15, 12, 0, 0, 1768446000},
+        {"<+0545>-5:45", 2026, 1, 15, 12, 0, 0, 1768478400 - 345 * 60},
+        {ny, 2026, 1, 15, 12, 0, 0, 1768496400},
+        {ny, 2026, 7, 15, 12, 0, 0, 1784131200},
+        // 01:59:59 EST and 03:00:00 EDT on 8 March are one second apart.
+        {ny, 2026, 3, 8, 1, 59, 59, 1772953199},
+        {ny, 2026, 3, 8, 3, 0, 0, 1772953200},
+        {ny, 2026, 11, 1, 0, 59, 59, 1793509199},
+        {ny, 2026, 11, 1, 2, 0, 0, 1793516400},
+        // Southern summer time spans the new year.
+        {syd, 2026, 1, 15, 12, 0, 0, 1768478400 - 11 * 3600},
+        {syd, 2026, 7, 15, 12, 0, 0, 1784116800 - 10 * 3600},
+        // A fifth-week rule falls back to the month's last weekday, at its own hour.
+        {berlin, 2026, 10, 25, 2, 59, 59, 1792889999},
+        {berlin, 2026, 10, 25, 3, 0, 0, 1792893600},
+        // A transition time keeps its seconds.
+        {seconds, 2026, 3, 29, 1, 0, 29, 1774746029},
+        {seconds, 2026, 3, 29, 2, 0, 30, 1774746030},
+        // A negative transition time is the previous day's clock.
+        {nuuk, 2026, 3, 28, 22, 59, 59, 1774745999},
+        {nuuk, 2026, 3, 29, 0, 0, 0, 1774746000},
+        // Summer time named without rules follows the US rules, as libc does.
+        {"EST5EDT", 2026, 7, 15, 12, 0, 0, 1784131200},
+        {"EST5EDT", 2026, 1, 15, 12, 0, 0, 1768496400},
+    };
+    for (const Row& r : rows) {
+        INFO(r.rule << " " << r.y << "-" << r.mo << "-" << r.d << " " << r.h << ":" << r.mi << ":"
+                    << r.s);
+        const auto got = posix_local_to_utc(r.rule, r.y, r.mo, r.d, r.h, r.mi, r.s);
+        REQUIRE(got.has_value());
+        CHECK(*got == r.epoch);
+    }
+    // A rule it cannot read, or a time that is not one, places nothing.
+    const Row bad[] = {
+        {"garbage", 2026, 1, 15, 12, 0, 0, 0}, {"EST5EDT,J60,J300", 2026, 1, 15, 12, 0, 0, 0},
+        {nullptr, 2026, 1, 15, 12, 0, 0, 0},   {"UTC0", 2026, 1, 32, 12, 0, 0, 0},
+        {"UTC0", 2026, 2, 29, 12, 0, 0, 0},    {"UTC0", 2026, 1, 15, 25, 0, 0, 0},
+        {"UTC0", 2026, 1, 15, 12, 60, 0, 0},   {"UTC0", 2026, 1, 15, 12, 0, 61, 0},
+    };
+    for (const Row& r : bad) {
+        INFO((r.rule ? r.rule : "null") << " " << r.d << " " << r.h << ":" << r.mi << ":" << r.s);
+        CHECK_FALSE(posix_local_to_utc(r.rule, r.y, r.mo, r.d, r.h, r.mi, r.s).has_value());
+    }
+}

@@ -1,0 +1,160 @@
+#!/usr/bin/env bats
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Meta-tests for scripts/check_esp32_xml_bindings.py: a name XML binds must be
+# registered by a file the ESP32 firmware compiles, in a branch it compiles.
+
+load helpers
+
+GATE="scripts/check_esp32_xml_bindings.py"
+
+setup() {
+    cd "$BATS_TEST_DIRNAME/../.." || return 1
+    ROOT="${BATS_TEST_TMPDIR:-$(mktemp -d)}/tree"
+    FW="$ROOT/firmware/helixscreen-esp32/components/helixapp"
+    mkdir -p "$ROOT/src" "$ROOT/include" "$ROOT/ui_xml" "$FW"
+    cat > "$FW/CMakeLists.txt" <<'CMAKE'
+target_compile_definitions(${COMPONENT_LIB} PRIVATE
+    HELIX_HAS_PLUGINS=0)
+CMAKE
+    echo "src/kept.cpp" > "$FW/app_srcs.txt"
+    cat > "$ROOT/ui_xml/demo.xml" <<'XML'
+<component><view>
+  <x callback="on_row"><bind_flag_if_eq subject="row_available" flag="hidden" ref_value="0"/></x>
+</view></component>
+XML
+}
+
+run_gate() {
+    run python3 "$GATE" --repo-root "$ROOT" --list
+}
+
+@test "a listed file, a firmware stub, an enabled widget, an unshipped translation and an overridden file stay silent" {
+    disabled_widget_tree
+    echo 'void reg() { lv_xml_register_event_cb(nullptr, "on_row", on_row); }' > "$ROOT/src/kept.cpp"
+    echo 'void reg() { lv_xml_register_subject(nullptr, "row_available", &row_available_); }' > "$FW/stub.cpp"
+    mkdir -p "$ROOT/ui_xml/translations" "$ROOT/firmware/helixscreen-esp32/ui_xml_overrides"
+    echo '<component><view><lv_roller/></view></component>' > "$ROOT/ui_xml/ok.xml"
+    echo '<component><view><lv_scale/></view></component>' > "$ROOT/ui_xml/translations/small.xml"
+    echo '<component><view><lv_scale/></view></component>' > "$ROOT/ui_xml/swapped.xml"
+    echo '<component><view/></component>' > "$ROOT/firmware/helixscreen-esp32/ui_xml_overrides/swapped.xml"
+    run_gate
+    [ "$status" -eq 0 ] || fail "$output"
+    lacks "on_row" "$output"
+    lacks "row_available" "$output"
+}
+
+@test "a registration in a branch the firmware compiles out is reported" {
+    cat > "$ROOT/src/kept.cpp" <<'CPP'
+void reg() {
+#if HELIX_HAS_PLUGINS
+    lv_xml_register_event_cb(nullptr, "on_row", on_row);
+#endif
+    lv_xml_register_subject(nullptr, "row_available", &row_available_);
+}
+CPP
+    run_gate
+    contains "callback:on_row" "$output"
+    lacks "row_available" "$output"
+    sed -i 's/#endif/#else\n    lv_xml_register_event_cb(nullptr, "on_row", on_noop);\n#endif/' "$ROOT/src/kept.cpp"
+    run_gate
+    lacks "on_row" "$output"
+}
+
+widget_tree() {
+    cat > "$FW/CMakeLists.txt" <<'CMAKE'
+target_compile_definitions(${COMPONENT_LIB} PRIVATE
+    HELIX_PLATFORM_ESP32=1)
+CMAKE
+    cat > "$ROOT/src/fancy.cpp" <<'CPP'
+void fancy_widget_init() {
+    lv_xml_register_widget("fancy_widget", create, apply);
+}
+CPP
+    cat > "$ROOT/src/kept.cpp" <<'CPP'
+void register_all() {
+#if !defined(HELIX_PLATFORM_ESP32)
+    fancy_widget_init();
+#endif
+}
+CPP
+    echo '<component><view><fancy_widget/></view></component>' > "$ROOT/ui_xml/demo.xml"
+    printf 'src/kept.cpp\nsrc/fancy.cpp\n' > "$FW/app_srcs.txt"
+}
+
+@test "a widget whose registering call the firmware compiles out is reported" {
+    widget_tree
+    echo 'void fancy_widget_init();' > "$FW/decl.cpp"
+    run_gate
+    contains "widget:fancy_widget" "$output"
+    contains "src/fancy.cpp" "$output"
+    sed -i '/#if/d; /#endif/d' "$ROOT/src/kept.cpp"
+    run_gate
+    lacks "fancy_widget" "$output"
+}
+
+exempt_tree() {
+    cat > "$ROOT/src/excluded.cpp" <<'CPP'
+void reg() {
+    lv_xml_register_event_cb(nullptr, "on_row", on_row);
+    lv_xml_register_event_cb(nullptr, "on_tune", on_tune);
+    lv_xml_register_subject(nullptr, "row_available", &row_available_);
+}
+CPP
+    echo '<component><view><x callback="on_tune"/></view></component>' > "$ROOT/ui_xml/tuning.xml"
+    printf '# never opened\ntuning.xml\n' > "$ROOT/exempt.txt"
+}
+
+run_exempt() {
+    run python3 "$GATE" --repo-root "$ROOT" --exempt "$ROOT/exempt.txt"
+}
+
+@test "a binding in a listed screen passes, one in an unlisted screen fails" {
+    exempt_tree
+    printf '# never opened\ntuning.xml\ndemo.xml\n' > "$ROOT/exempt.txt"
+    run_exempt
+    [ "$status" -eq 0 ]
+    printf '# never opened\ntuning.xml\n' > "$ROOT/exempt.txt"
+    run_exempt
+    [ "$status" -eq 1 ]
+    contains "callback:on_row" "$output"
+    contains "subject:row_available" "$output"
+    contains "demo.xml" "$output"
+    lacks "on_tune" "$output"
+}
+
+disabled_widget_tree() {
+    mkdir -p "$ROOT/firmware/helixscreen-esp32/components/helixcore" "$ROOT/lib/helix-xml/src/xml"
+    cat > "$ROOT/firmware/helixscreen-esp32/components/helixcore/lv_conf.h" <<'CONF'
+#define LV_USE_XML 1
+#define LV_USE_SCALE 0
+#define LV_USE_SCALE_SECTION 1
+#define LV_USE_ROLLER 1
+CONF
+    cat > "$ROOT/lib/helix-xml/src/xml/lv_xml.c" <<'C'
+#if LV_USE_XML
+#if LV_USE_SCALE
+    lv_xml_register_widget("lv_scale", create, apply);
+#if LV_USE_SCALE_SECTION
+    lv_xml_register_widget("lv_scale-section", create, apply);
+#endif
+#endif
+#if LV_USE_ROLLER
+    lv_xml_register_widget("lv_roller", create, apply);
+#endif
+#endif
+C
+}
+
+@test "firmware XML using a widget lv_conf.h compiles out fails, an unreadable registration table fails too" {
+    disabled_widget_tree
+    echo '<component><view><lv_scale-section/></view></component>' > "$ROOT/ui_xml/gauge.xml"
+    run python3 "$GATE" --repo-root "$ROOT"
+    [ "$status" -eq 1 ]
+    contains "gauge.xml: <lv_scale-section> needs LV_USE_SCALE" "$output"
+
+    echo '/* no registrations */' > "$ROOT/lib/helix-xml/src/xml/lv_xml.c"
+    run python3 "$GATE" --repo-root "$ROOT"
+    [ "$status" -eq 1 ]
+    contains "cannot judge" "$output"
+}

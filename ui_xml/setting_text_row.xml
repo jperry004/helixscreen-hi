@@ -1,0 +1,28 @@
+<?xml version="1.0"?>
+<!-- Copyright (C) 2025-2026 356C LLC -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Reusable Settings Free-Text Row Component -->
+<!-- Responsive: compact padding on micro breakpoint, info icon for descriptions -->
+<!-- A setting whose value is free text; tapping the field opens the keyboard. -->
+<component>
+  <api>
+    <prop name="label" type="string" default="Setting"/>
+    <prop name="label_tag" type="string" default=""/>
+    <prop name="icon" type="string" default=""/>
+    <prop name="description" type="string" default=""/>
+    <prop name="description_tag" type="string" default=""/>
+    <prop name="value" type="string" default=""/>
+    <prop name="placeholder" type="string" default=""/>
+    <prop name="callback" type="string" default=""/>
+  </api>
+  <view name="text_row"
+        extends="setting_row" label="$label" label_tag="$label_tag" icon="$icon" description="$description"
+        description_tag="$description_tag" info_pad="#space_xxs">
+    <!-- Free-text field; KeyboardManager raises the on-screen keyboard when it
+         takes focus, and the ready trigger reports the keyboard's confirm. -->
+    <text_input name="value_input" width="40%" text="$value" placeholder_text="$placeholder">
+      <event_cb trigger="ready" callback="$callback"/>
+      <event_cb trigger="defocused" callback="$callback"/>
+    </text_input>
+  </view>
+</component>

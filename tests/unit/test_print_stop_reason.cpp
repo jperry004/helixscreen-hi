@@ -1,0 +1,374 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include "../fake_moonraker_client.h"
+#include "../lvgl_test_fixture.h"
+#include "../test_helpers/print_state_test_drivers.h"
+#include "../test_helpers/update_queue_test_access.h"
+#include "app_globals.h"
+#include "core/update_queue.h"
+#include "print_stop_reason.h"
+#include "printer_print_state.h"
+#include "printer_state.h"
+#include "test_helpers/printer_state_test_access.h"
+
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "../catch_amalgamated.hpp"
+#include "hv/json.hpp"
+
+using namespace helix;
+using json = nlohmann::json;
+
+namespace {
+
+constexpr double kEnd = 1'700'000'000.0;
+
+// What a Voron's AFC wrote when it paused on a lane it could not load.
+constexpr const char* kAfcLoadFailure =
+    "!! lane3 filament failed to trigger pre extruder gear toolhead sensor, CHECK FILAMENT PATH\n"
+    "||=====||====||==>--||\n"
+    "TRG   LOAD   HUB   TOOL\n"
+    "To resolve set lane loaded with `SET_LANE_LOADED LANE=lane3` macro.\n"
+    "Manually move filament with LANE_MOVE macro";
+
+json response(std::vector<std::string> lines) {
+    return json{{"params", lines}};
+}
+
+/// Counts reads and keeps the last continuation so a test can answer it.
+class StoreClient : public test::FakeMoonrakerClient {
+  public:
+    void get_gcode_store(int count,
+                         std::function<void(const std::vector<GcodeStoreEntry>&)> on_success,
+                         helix::SharedCallback<void(const MoonrakerError&)>) override {
+        ++reads;
+        last_count = count;
+        reply = std::move(on_success);
+    }
+    int reads = 0;
+    int last_count = 0;
+    std::function<void(const std::vector<GcodeStoreEntry>&)> reply;
+};
+
+class TrackerFixture : public LVGLTestFixture {
+  public:
+    TrackerFixture() {
+        auto& ps = get_printer_state();
+        PrinterStateTestAccess::reset(ps);
+        ps.init_subjects(false);
+        test::set_wire_state(ps, PrintJobState::PRINTING);
+        tracker_ = std::make_unique<PrintStopReasonTracker>(client_, ps, [this] { return now_; });
+        settle();
+    }
+
+    ~TrackerFixture() override {
+        tracker_.reset();
+        test::set_wire_state(get_printer_state(), PrintJobState::STANDBY);
+        settle();
+    }
+
+    static void settle() {
+        ui::UpdateQueue::instance().drain_until_empty();
+    }
+
+    static std::string reason() {
+        return lv_subject_get_string(
+            get_printer_state().print_state().get_print_stop_reason_subject());
+    }
+
+    static int reason_visible() {
+        return lv_subject_get_int(
+            get_printer_state().print_state().get_print_stop_reason_visible_subject());
+    }
+
+    void end(const char* state, const char* message = nullptr) {
+        json stats = {{"state", state}};
+        if (message) {
+            stats["message"] = message;
+        }
+        get_printer_state().update_from_status(json{{"print_stats", stats}});
+        settle();
+    }
+
+    double now_ = kEnd;
+    StoreClient client_;
+    std::unique_ptr<PrintStopReasonTracker> tracker_;
+};
+
+} // namespace
+
+TEST_CASE_METHOD(TrackerFixture, "stop reason tracker: the tapped error explains a cancel",
+                 "[print_completion][stop_reason]") {
+    now_ = kEnd - 2;
+    REQUIRE(client_.fire_notification("notify_gcode_response",
+                                      response({"!! Quad gantry level failed"})));
+    settle();
+    CHECK(reason().empty());
+
+    now_ = kEnd;
+    end("cancelled");
+    CHECK(reason() == "Quad gantry level failed");
+    CHECK(reason_visible() == 1);
+    CHECK(client_.reads == 0);
+
+    // Klipper's reset to standby leaves the reason up; a new print clears it.
+    end("standby");
+    CHECK(reason() == "Quad gantry level failed");
+    end("printing");
+    CHECK(reason().empty());
+    CHECK(reason_visible() == 0);
+}
+
+TEST_CASE_METHOD(TrackerFixture, "stop reason tracker: Klipper's message outlives its reset",
+                 "[print_completion][stop_reason]") {
+    end("error", "Heater bed not heating at expected rate");
+    CHECK(reason() == "Heater bed is not heating as expected");
+    get_printer_state().update_from_status(json{{"print_stats", {{"message", ""}}}});
+    settle();
+    CHECK(reason() == "Heater bed is not heating as expected");
+}
+
+TEST_CASE_METHOD(TrackerFixture,
+                 "stop reason tracker: the gcode store explains only what a live line places",
+                 "[print_completion][stop_reason]") {
+    struct Line {
+        double age; ///< seconds before the end, on Moonraker's own clock
+        const char* message;
+        const char* type;
+    };
+    struct Row {
+        const char* label;
+        std::vector<std::pair<double, const char*>> tapped; ///< seconds before the end, line
+        const char* end;
+        std::vector<Line> store;
+        const char* expected;
+    };
+    constexpr const char* kAfcText =
+        "lane3 filament failed to trigger pre extruder gear toolhead sensor, CHECK FILAMENT PATH";
+    const Row rows[] = {
+        {"a cancel",
+         {{120, "!! An old failure"}, {1, "// Canceling"}},
+         "cancelled",
+         {{30, "!! Too old to matter", "response"},
+          {2, "!! Quad gantry level failed", "response"},
+          {1, "// Canceling", "response"},
+          {0, "CANCEL_PRINT", "command"}},
+         "Quad gantry level failed"},
+        {"a pause",
+         {{0, "PAUSING"}},
+         "paused",
+         {{0.2, kAfcLoadFailure, "response"},
+          {0, "PAUSING", "response"},
+          {-0.3, "// idle_timeout: Timeout set to 43200 s", "response"}},
+         kAfcText},
+        // The last line the screen saw, twenty minutes before a pause that printed nothing.
+        {"an old error in a quiet store",
+         {{20 * 60, "// Filament loaded"}},
+         "paused",
+         {{20 * 60 + 3, "!! Heater extruder not heating at expected rate", "response"},
+          {20 * 60, "// Filament loaded", "response"}},
+         ""},
+        {"no line seen live",
+         {},
+         "paused",
+         {{0.2, kAfcLoadFailure, "response"}, {0, "PAUSING", "response"}},
+         ""},
+    };
+    int reads = 0;
+    for (const Row& row : rows) {
+        INFO(row.label);
+        end("printing");
+        // The old tracker unregisters its tap by name, so it goes before the new one registers.
+        tracker_.reset();
+        tracker_ = std::make_unique<PrintStopReasonTracker>(client_, get_printer_state(),
+                                                            [this] { return now_; });
+        settle();
+        for (const auto& [age, line] : row.tapped) {
+            now_ = kEnd - age;
+            client_.fire_notification("notify_gcode_response", response({line}));
+        }
+        settle();
+        now_ = kEnd;
+        end(row.end);
+        CHECK(reason().empty());
+        REQUIRE(client_.reads == ++reads);
+        CHECK(client_.last_count == PrintStopReasonTracker::kGcodeStoreCount);
+
+        // Moonraker's clock runs 500s behind the screen's; the store places itself.
+        std::vector<GcodeStoreEntry> store;
+        for (const Line& line : row.store) {
+            store.push_back({line.message, kEnd - 500 - line.age, line.type});
+        }
+        client_.reply(store);
+        settle();
+        CHECK(reason() == row.expected);
+        CHECK(reason_visible() == (*row.expected ? 1 : 0));
+    }
+}
+
+TEST_CASE_METHOD(TrackerFixture,
+                 "stop reason tracker: an error arriving just after the end fills in",
+                 "[print_completion][stop_reason]") {
+    end("cancelled");
+    CHECK(reason().empty());
+    now_ = kEnd + 1;
+    client_.fire_notification("notify_gcode_response", response({"!! Probe triggered prior"}));
+    settle();
+    CHECK(reason() == "Probe triggered prior");
+}
+
+TEST_CASE_METHOD(TrackerFixture, "stop reason tracker: a pause shows the error that caused it",
+                 "[print_completion][stop_reason]") {
+    auto& ps = get_printer_state();
+    ps.update_from_status(json{{"display_status", {{"message", "Print starting..."}}}});
+    settle();
+    REQUIRE(lv_subject_get_int(ps.print_state().get_display_message_visible_subject()) == 1);
+
+    now_ = kEnd - 40 * 60;
+    client_.fire_notification("notify_gcode_response",
+                              response({"!! Move out of range: 251.000 100.000 0.300 [12.400]"}));
+    now_ = kEnd - 1;
+    client_.fire_notification("notify_gcode_response", response({kAfcLoadFailure}));
+    settle();
+
+    now_ = kEnd;
+    end("paused");
+    CHECK(
+        reason() ==
+        "lane3 filament failed to trigger pre extruder gear toolhead sensor, CHECK FILAMENT PATH");
+    // The reason, not the macro's leftover M117, is the status while paused.
+    CHECK(lv_subject_get_int(ps.print_state().get_display_message_visible_subject()) == 0);
+
+    end("printing");
+    CHECK(reason().empty());
+    CHECK(lv_subject_get_int(ps.print_state().get_display_message_visible_subject()) == 1);
+}
+
+TEST_CASE("gcode store clock shift: the newest response matching the line seen live",
+          "[stop_reason]") {
+    std::vector<GcodeStoreEntry> store(3);
+    store[0] = {"ok", 10.0, "response"};
+    store[1] = {"ok", 20.0, "response"};
+    store[2] = {"ok", 30.0, "command"};
+    const auto shift = gcode_store_clock_shift(store, "ok", 1000.0);
+    REQUIRE(shift.has_value());
+    CHECK(*shift == 980.0);
+    CHECK_FALSE(gcode_store_clock_shift(store, "missing", 1000.0).has_value());
+    CHECK_FALSE(gcode_store_clock_shift({}, "ok", 1000.0).has_value());
+}
+
+TEST_CASE_METHOD(TrackerFixture,
+                 "stop reason tracker: a tap delivered after the tracker is gone does nothing",
+                 "[print_completion][stop_reason]") {
+    auto it = client_.method_callbacks.find("notify_gcode_response");
+    REQUIRE(it != client_.method_callbacks.end());
+    REQUIRE(it->second.size() == 1);
+    // The client invokes a copy taken under its lock, after releasing it, so
+    // unregistering does not stop a delivery already on its way.
+    auto in_flight = it->second.front().callback;
+
+    tracker_.reset();
+    int clock_reads = 0;
+    tracker_ =
+        std::make_unique<PrintStopReasonTracker>(client_, get_printer_state(), [&clock_reads] {
+            ++clock_reads;
+            return kEnd;
+        });
+    REQUIRE(client_.method_callbacks["notify_gcode_response"].size() == 1);
+    auto counted = client_.method_callbacks["notify_gcode_response"].front().callback;
+    tracker_.reset();
+    settle();
+    REQUIRE(clock_reads == 0);
+    const std::string error_before = get_printer_state().print_state().last_gcode_error();
+
+    counted(response({"!! Quad gantry level failed"}));
+    in_flight(response({"!! Quad gantry level failed"}));
+    CHECK(clock_reads == 0);
+    CHECK(ui::UpdateQueueTestAccess::pending_count(ui::UpdateQueue::instance()) == 0);
+    settle();
+    CHECK(get_printer_state().print_state().last_gcode_error() == error_before);
+}
+
+// What Print Handy sends with M117 right before it pauses (#2130;
+// print_handy/runtime/pause_reason.py, catduckgnaf/print-handy#1629).
+constexpr const char* kPrintHandySpaghetti = "Paused by Print Handy: possible spaghetti";
+
+static void display_message(const char* text, bool whole_objects = false) {
+    get_printer_state().update_from_status(json{{"display_status", {{"message", text}}}}, 0.0,
+                                           false, std::nullopt, whole_objects);
+}
+
+TEST_CASE_METHOD(TrackerFixture,
+                 "stop reason tracker: an outside monitor's announcement explains its pause",
+                 "[print_completion][stop_reason]") {
+    auto& ps = get_printer_state();
+    // An error just before loses to the announcement; the pause macro's own
+    // M117 after it does not erase it.
+    now_ = kEnd - 3;
+    client_.fire_notification("notify_gcode_response", response({"!! Unknown command:\"FOO\""}));
+    display_message(kPrintHandySpaghetti);
+    now_ = kEnd - 1;
+    display_message("Paused");
+    settle();
+    CHECK(reason().empty());
+
+    now_ = kEnd;
+    end("paused");
+    CHECK(reason() == "Paused by Print Handy: possible spaghetti");
+    CHECK(client_.reads == 0);
+    // The reason stands in for the M117 row, so the screen says it once.
+    CHECK(lv_subject_get_int(ps.print_state().get_display_message_visible_subject()) == 0);
+
+    // Resumed: the reason goes with the pause.
+    end("printing");
+    CHECK(reason().empty());
+
+    // One a moment after the next pause fills in, and a cancel keeps it.
+    now_ = kEnd + 100;
+    end("paused");
+    now_ = kEnd + 101;
+    display_message("Paused by Print Handy: paused from chat");
+    settle();
+    CHECK(reason() == "Paused by Print Handy: paused from chat");
+    now_ = kEnd + 200;
+    end("cancelled");
+    CHECK(reason() == "Paused by Print Handy: paused from chat");
+}
+
+TEST_CASE_METHOD(TrackerFixture, "stop reason tracker: an announcement in the pause's frame counts",
+                 "[print_completion][stop_reason]") {
+    get_printer_state().update_from_status(
+        json{{"print_stats", {{"state", "paused"}}},
+             {"display_status", {{"message", kPrintHandySpaghetti}}}});
+    settle();
+    CHECK(reason() == "Paused by Print Handy: possible spaghetti");
+}
+
+TEST_CASE_METHOD(TrackerFixture,
+                 "stop reason tracker: a U1 load failure reads in plain words, paused and canceled",
+                 "[print_completion][stop_reason][feed_failure]") {
+    // The console line the U1 printed alongside the pause, uncoded.
+    constexpr const char* kRaw =
+        "extruder[0]: state: load_extruding, error: move_extrude!raw msg:logic error!";
+    now_ = kEnd - 1;
+    client_.fire_notification("notify_gcode_response", response({std::string("!! ") + kRaw}));
+    settle();
+
+    now_ = kEnd;
+    get_printer_state().update_from_status(
+        json{{"print_stats",
+              {{"state", "paused"},
+               {"exception",
+                {{"id", 525}, {"index", 0}, {"code", 51}, {"level", 2}, {"message", kRaw}}}}}});
+    settle();
+    CHECK(reason() == "Toolhead 1 could not load its filament");
+
+    now_ = kEnd + 120;
+    get_printer_state().update_from_status(
+        json{{"print_stats",
+              {{"state", "cancelled"}, {"message", kRaw}, {"exception", json::object()}}}});
+    settle();
+    CHECK(reason() == "Toolhead 1 could not load its filament");
+}

@@ -1,0 +1,73 @@
+#!/usr/bin/env bats
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Pins the size-flag treatment the 128MB-class boards depend on: ENABLE_MOCKS=no
+# and -DNDEBUG. -fno-rtti reaches our C++ on every device target but never the
+
+load helpers
+
+# The 110-128MB boards. cc1 is 112MB, ad5m/ad5m-br are the same 110MB hardware;
+# armv7 is their one build, and ad5m and cc1 are its spellings.
+LEAN_TARGETS="armv7 cc1 ad5m ad5m-br"
+
+# Roomy board, same Makefile paths: the control that proves these assertions
+# discriminate rather than pass on everything.
+CONTROL_TARGET="pi"
+
+mkvar() {
+    local target="$1" var="$2"
+    shift 2
+    scratch_make -n PLATFORM_TARGET="$target" CROSS_COMPILE= CC=gcc CXX=g++ "$@" "print-var-$var" 2>/dev/null
+}
+
+@test "size flags: class targets are mock-free with -DNDEBUG, as is a packaged build on a roomy one" {
+    local t v
+    for t in $LEAN_TARGETS; do
+        mkvar "$t" ENABLE_MOCKS | grep -qE '(^|")no("|$)' ||
+            { echo "row: $t does not set ENABLE_MOCKS := no"; return 1; }
+        # The variable is only half of it: what ships is the define.
+        mkvar "$t" CXXFLAGS | grep -q 'DHELIX_ENABLE_MOCKS' &&
+            { echo "row: $t CXXFLAGS still has -DHELIX_ENABLE_MOCKS"; return 1; }
+        for v in CFLAGS CXXFLAGS SUBMODULE_CFLAGS SUBMODULE_CXXFLAGS; do
+            mkvar "$t" "$v" | grep -q 'DNDEBUG' || { echo "row: $t $v lacks -DNDEBUG"; return 1; }
+        done
+    done
+    mkvar "$CONTROL_TARGET" CXXFLAGS HELIX_PACKAGING=1 | grep -q 'DHELIX_ENABLE_MOCKS' &&
+        { echo "row: $CONTROL_TARGET compiles the mocks under HELIX_PACKAGING=1"; return 1; }
+    return 0
+}
+
+@test "size flags: the class membership list is exactly armv7 cc1 ad5m ad5m-br" {
+    local all found=""
+    # Every target a platform block names: `ifeq ($(PLATFORM_TARGET),x)` and the
+    # spellings a unified block lists in `$(filter a b c,$(PLATFORM_TARGET))`.
+    all=$( {
+        grep -oE 'ifeq \(\$\(PLATFORM_TARGET\),[a-z0-9_-]+\)' "$BATS_TEST_DIRNAME/../../mk/cross.mk" \
+            | sed 's/.*,\(.*\))/\1/'
+        grep -oE '\$\(filter [a-z0-9_ -]+,\$\(PLATFORM_TARGET\)\)' "$BATS_TEST_DIRNAME/../../mk/cross.mk" \
+            | sed 's/^\$(filter \([^,]*\),.*/\1/' | tr ' ' '\n'
+    } | grep -v '^$' | sort -u)
+
+    [ -n "$all" ] || {
+        echo "could not enumerate PLATFORM_TARGETs from mk/cross.mk"
+        return 1
+    }
+
+    for t in $all; do
+        if mkvar "$t" CXXFLAGS | grep -q 'DNDEBUG'; then
+            found="$found $t"
+        fi
+    done
+
+    local expected
+    expected=$(echo "$LEAN_TARGETS" | tr ' ' '\n' | sort | tr '\n' ' ')
+    found=$(echo "$found" | tr ' ' '\n' | grep -v '^$' | sort | tr '\n' ' ')
+
+    [ "$found" = "$expected" ] || {
+        echo "size-flag membership drifted."
+        echo "  expected: $expected"
+        echo "  actual:   $found"
+        echo "A new 128MB-class board needs its own cross build and a boot check"
+        echo "on the real device before it joins this list."
+        return 1
+    }
+}

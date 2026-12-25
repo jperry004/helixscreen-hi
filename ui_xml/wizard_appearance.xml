@@ -1,0 +1,46 @@
+<?xml version="1.0"?>
+<!-- Copyright (C) 2025-2026 356C LLC -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<component>
+  <!-- First-Run Wizard: how HelixScreen looks. Every row shares its subject and callback with
+       the settings overlay that owns the same setting, except UI Scale, which tells the wizard
+       when the size it picked needs a restart. -->
+  <consts>
+    <str name="step_title" value="Appearance" value_tag="Appearance"/>
+    <str name="step_subtitle"
+         value="Pick the size and look of the screen. You can change these later in Settings."
+         value_tag="Pick the size and look of the screen. You can change these later in Settings."/>
+  </consts>
+  <view name="wizard_appearance_root"
+        extends="lv_obj" width="100%" height="100%" style_bg_opa="0" style_border_width="0" style_pad_all="0"
+        flex_flow="column" style_flex_main_place="start" style_flex_cross_place="center">
+    <ui_card width="100%" flex_grow="1" style_pad_all="0" flex_flow="column" scrollable="true">
+      <!-- Options are Automatic and the sizes that fit this screen, filled in C++ -->
+      <setting_dropdown_row name="row_ui_scale"
+                            label="UI Scale" icon="magnify" description="Text and button size. Applies after restart."
+                            options="" callback="on_wizard_ui_scale_changed">
+        <bind_flag_if_eq subject="wizard_appearance_show_ui_scale" flag="hidden" ref_value="0"/>
+      </setting_dropdown_row>
+      <!-- Shown while the picked size differs from the one running: Next restarts the app -->
+      <lv_obj name="ui_scale_restart_note"
+              width="100%" height="content" style_bg_opa="0" style_border_width="0" style_pad_left="#space_lg"
+              style_pad_right="#space_lg" style_pad_bottom="#space_sm" style_pad_top="0" flex_flow="row"
+              style_flex_cross_place="center" style_pad_column="#space_sm" scrollable="false">
+        <bind_flag_if_eq subject="wizard_appearance_scale_restart" flag="hidden" ref_value="0"/>
+        <icon src="alert_circle" size="xs" variant="warning"/>
+        <text_small name="ui_scale_restart_note_text"
+                    flex_grow="1" long_mode="wrap" style_text_color="#warning"
+                    text="HelixScreen restarts when you press Next, to apply the new size."/>
+      </lv_obj>
+      <!-- Options are the discovered themes, filled in C++ -->
+      <setting_dropdown_row name="row_theme"
+                            label="Theme" icon="palette" description="Colors for every screen" options=""
+                            callback="on_wizard_theme_changed"/>
+      <setting_toggle_row name="row_dark_mode"
+                          label="Dark Mode" icon="light_off" description="Switch between light and dark themes"
+                          subject="settings_dark_mode" callback="on_dark_mode_changed">
+        <bind_state_if_eq subject="settings_dark_mode_available" state="disabled" ref_value="0"/>
+      </setting_toggle_row>
+    </ui_card>
+  </view>
+</component>

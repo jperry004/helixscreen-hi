@@ -1,0 +1,31 @@
+<?xml version="1.0"?>
+<!-- Copyright (C) 2025-2026 356C LLC -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Network Test Modal - Tests local connection and internet access -->
+<!-- Uses vertical step progress widget created dynamically in C++ -->
+<!-- NOTE: Backdrop created programmatically by Modal system -->
+<component>
+  <!-- NOTE: test_complete subject is registered globally in C++ (network_settings_overlay.cpp) -->
+  <view name="network_test_modal"
+        extends="dialog_frame" style_min_width="300" style_max_width="380" title="Network Test" icon="lan">
+    <!-- Step progress container - widget created dynamically in C++ -->
+    <lv_obj name="step_container"
+            width="100%" height="content" style_min_height="104" style_pad_left="#space_xs" style_pad_right="0"
+            style_pad_top="#space_sm" style_pad_bottom="0" scrollable="false"/>
+    <!-- Outcome line: the failure, or the warning when the test still passed -->
+    <text_small name="test_result_message"
+                width="100%" bind_text="test_result_message" long_mode="wrap" style_pad_top="#space_sm"
+                style_pad_left="#space_xs"/>
+    <dialog_frame-footer>
+      <divider_horizontal/>
+      <!-- Close button row. Named apart from the frame's hidden header X (btn_close). -->
+      <lv_obj width="100%" height="#modal_button_height" style_pad_all="0">
+        <ui_button name="btn_test_close" width="100%" height="100%" text="Close">
+          <!-- Disabled while test is running (test_complete=0) -->
+          <bind_state_if_eq subject="test_complete" state="disabled" ref_value="0"/>
+          <event_cb trigger="clicked" callback="on_network_test_close"/>
+        </ui_button>
+      </lv_obj>
+    </dialog_frame-footer>
+  </view>
+</component>

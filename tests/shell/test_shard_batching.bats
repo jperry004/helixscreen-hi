@@ -1,0 +1,238 @@
+#!/usr/bin/env bats
+# SPDX-License-Identifier: GPL-3.0-or-later
+# The unit sweep's shard runner (`run_tests_parallel` in mk/tests.mk). With a
+
+bats_require_minimum_version 1.5.0
+load helpers
+
+setup() {
+    unset JOBPOOL
+    # Every sweep here runs as an idle host unless a case names a load: the real
+    # one-minute average would stretch the short budgets these cases time out on.
+    export HELIX_SHARD_HOST_LOAD=0 HELIX_SHARD_HOST_CORES=72
+    export HELIX_JOBPOOL="$BATS_TEST_TMPDIR/fake-jobpool"
+    export POOL_LOG="$BATS_TEST_TMPDIR/pool.log"
+    FAKE_BIN="$BATS_TEST_TMPDIR/fake-tests"
+    cat > "$FAKE_BIN" <<'EOF'
+#!/bin/sh
+# Listing is instant, so only a run can hang.
+case " $* " in *" --list-tests "*) exit 0 ;; esac
+i=""
+while [ $# -gt 0 ]; do
+    [ "$1" = --shard-index ] && i=$2
+    shift
+done
+echo "ran under token=${FAKE_TOKEN:-none}"
+[ "$i" = "${FAIL_SHARD:-x}" ] && { echo "test cases: 1 | 1 failed"; exit 1; }
+[ -n "${HELIX_TEST_PROGRESS_FILE:-}" ] && echo "running case of shard $i" > "$HELIX_TEST_PROGRESS_FILE"
+[ "$i" = "${HANG_SHARD:-x}" ] && sleep "${HANG_SECS:-5}"
+[ "$i" = "${LEAK_SHARD:-x}" ] && echo '[ISOLATION-LEAK] test "leaky case" did not restore: HOME (auto-healed)'
+echo "All tests passed"
+[ "$i" = "${CRASH_SHARD:-x}" ] && exit 139
+[ -n "${FAKE_TOKEN:-}" ] && echo "end $FAKE_TOKEN" >> "$POOL_LOG"
+exit 0
+EOF
+    chmod +x "$FAKE_BIN"
+}
+
+@test "a case that leaves an environment variable changed fails the sweep" {
+    JOBPOOL=0 LEAK_SHARD=1 run sweep 4
+    [ "$status" -ne 0 ]
+    contains "leaky case left changed: HOME" "$output"
+    contains "A test case left the process changed for later cases" "$output"
+    contains "One or more test shards failed" "$output"
+    JOBPOOL=0 LEAK_SHARD=1 ENV_LEAK_GATE=0 run sweep 4
+    [ "$status" -eq 0 ]
+    lacks "left changed" "$output"
+    lacks "One or more test shards failed" "$output"
+    JOBPOOL=0 run sweep 4
+    [ "$status" -eq 0 ]
+    contains "no case left an environment variable or the working directory changed" "$output"
+}
+
+# A live pool. with-token logs take/give around the command and names the
+# token in FAKE_TOKEN so the shards can report which one they ran under.
+live_pool() {
+    cat > "$HELIX_JOBPOOL" <<'EOF'
+#!/bin/sh
+case "$1" in
+    target) echo 4 ;;
+    with-token)
+        shift; [ "$1" = -- ] && shift
+        n=$(date +%s%N)
+        echo "take $n" >> "$POOL_LOG"
+        FAKE_TOKEN=$n "$@"; rc=$?
+        echo "give $n" >> "$POOL_LOG"
+        exit $rc ;;
+    *) exit 2 ;;
+esac
+EOF
+    chmod +x "$HELIX_JOBPOOL"
+}
+
+# sweep SHARDS [make overrides...]: run the shard runner alone, no build,
+# split by position (this fake binary cannot list its cases).
+sweep() {
+    local n=$1; shift
+    scratch_make TEST_BIN="$FAKE_BIN" NPROCS="$n" SHARD_PLAN=0 \
+        SHARD_ARTIFACT_ROOT="$BATS_TEST_TMPDIR" SHARD_RETRIES=1 "$@" \
+        --eval 'sweep-under-test: ; @$(call run_tests_parallel,"~[.]")' sweep-under-test
+}
+
+plan_fake() {
+    FAKE_BIN="$BATS_TEST_TMPDIR/fake-plan-tests"
+    export RAN_LOG="$BATS_TEST_TMPDIR/ran.log"
+    cat > "$FAKE_BIN" <<'EOF'
+#!/bin/bash
+input="" listing=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --input-file) input=$2; shift ;;
+        --list-tests) listing=1 ;;
+        --shard-index) echo "split by position"; echo "All tests passed (1 assertion in 1 test case)"; exit 0 ;;
+    esac
+    shift
+done
+if [ "$listing" = 1 ]; then
+    if [ -n "$input" ]; then
+        mapfile -t names < <(sed -e 's/^"\(.*\)"$/\1/' -e 's/\\\(.\)/\1/g' "$input")
+    else
+        names=(heavy-a heavy-b "#7 cheap, one" cheap-2 cheap-3 cheap-4)
+    fi
+    echo '<?xml version="1.0"?><MatchingTests>'
+    i=0
+    for n in "${names[@]}"; do
+        i=$((i + 1))
+        [ -n "$input" ] && [ "$n" = "${LOSE_CASE:-}" ] && continue
+        echo "<TestCase><Name>$n</Name><SourceInfo><File>tests/unit/f$i.cpp</File></SourceInfo></TestCase>"
+    done
+    echo '</MatchingTests>'
+    exit 0
+fi
+sed "s|^|${input##*/} |" "$input" >> "$RAN_LOG"
+k=$(wc -l < "$input" | tr -d ' ')
+case "$input" in */"${SHORT_SHARD:-x}".txt) k=$((k - 1)) ;; esac
+crash=0
+case "$input" in */"${CRASH_SHARD:-x}".txt) crash=1 ;; esac
+[ "$crash" = 1 ] && [ -z "${CRASH_AFTER_TOTALS:-}" ] && kill -SEGV $$
+echo "All tests passed (1 assertion in $k test cases)"
+[ "$crash" = 1 ] && kill -SEGV $$
+exit 0
+EOF
+    chmod +x "$FAKE_BIN"
+    WEIGHTS="$BATS_TEST_TMPDIR/weights.tsv"
+    printf '# default 0.01\n5.0\theavy-a\n5.0\theavy-b\n' > "$WEIGHTS"
+}
+
+# planned_sweep SHARDS [make overrides...]: the runner as unit-sweep calls it.
+planned_sweep() {
+    local n=$1; shift
+    scratch_make TEST_BIN="$FAKE_BIN" NPROCS="$n" SHARD_WEIGHTS="$WEIGHTS" SHARD_PLAN_MAX=64 \
+        SHARD_ARTIFACT_ROOT="$BATS_TEST_TMPDIR" SHARD_RETRIES=1 "$@" \
+        --eval 'sweep-under-test: ; @$(call run_tests_parallel,"~[.]")' sweep-under-test
+}
+
+@test "a declaration-order sweep runs each shard from its measured plan, every case once" {
+    plan_fake
+    JOBPOOL=0 run planned_sweep 2
+    [ "$status" -eq 0 ]
+    contains "shard plan: 6 cases in 2 shards, 2 by measured time" "$output"
+    contains "split=measured" "$output"
+    lacks "split by position" "$output"
+    [ "$(cut -d' ' -f2- "$RAN_LOG" | sort)" = "$(printf '%s\n' '"#7 cheap\, one"' '"cheap-2"' '"cheap-3"' '"cheap-4"' '"heavy-a"' '"heavy-b"')" ]
+    # The two measured cases hold nearly all the time, so they run apart.
+    [ "$(grep heavy-a "$RAN_LOG" | cut -d' ' -f1)" != "$(grep heavy-b "$RAN_LOG" | cut -d' ' -f1)" ]
+}
+
+@test "a plan whose shards do not list every case once fails the sweep before any shard runs" {
+    plan_fake
+    JOBPOOL=0 LOSE_CASE=cheap-3 run planned_sweep 2
+    [ "$status" -ne 0 ]
+    contains "1 case(s) in no shard, e.g. 'cheap-3'" "$output"
+    contains "the shard plan failed" "$output"
+    [ ! -e "$RAN_LOG" ]
+}
+
+@test "a planned sweep whose shards ran fewer cases than the plan holds fails" {
+    plan_fake
+    JOBPOOL=0 SHORT_SHARD=1 run planned_sweep 2
+    [ "$status" -ne 0 ]
+    contains "Shard 1 ran 2 of the 3 case(s) its plan holds" "$output"
+    lacks "Shard 0 ran" "$output"
+}
+
+@test "a planned shard that dies before its totals fails the sweep; one that dies after them warns" {
+    plan_fake
+    JOBPOOL=0 CRASH_SHARD=1 run planned_sweep 2 SHARD_CRASH_FAILS=0
+    [ "$status" -ne 0 ]
+    contains "Shard 1 crashed after its assertions passed (signal 11)" "$output"
+    contains "Shard 1 ran 0 of the 3 case(s) its plan holds" "$output"
+    contains "One or more test shards failed" "$output"
+    JOBPOOL=0 CRASH_SHARD=1 CRASH_AFTER_TOTALS=1 run planned_sweep 2 SHARD_CRASH_FAILS=0
+    [ "$status" -eq 0 ] || fail "$output"
+    contains "Shard 1 crashed after its assertions passed (signal 11)" "$output"
+    lacks "of the 3 case(s) its plan holds" "$output"
+}
+
+token_of() { # <shard> <output>
+    printf '%s\n' "$2" | sed -n "s/^\[shard $1\] ran under token=//p"
+}
+
+@test "a failing and a timed-out shard are reported, and their tokens come back" {
+    live_pool
+    HANG_SECS=3 FAIL_SHARD=1 HANG_SHARD=4 run sweep 6 SHARD_TIMEOUT=1 SHARD_RETRIES=0
+    [ "$status" -ne 0 ]
+    contains "Shard 1 had test failures" "$output"
+    contains "Shard 4 failed (exit 124)" "$output"
+    contains "One or more test shards failed" "$output"
+    [ "$(grep -c '^take' "$POOL_LOG")" -eq 2 ]
+    [ "$(grep -c '^give' "$POOL_LOG")" -eq 2 ]
+}
+
+@test "a shard's budget is the timeout on an idle host and stretches with load, at most to the cap" {
+    local load cores cap want
+    while read -r load cores cap want; do
+        HELIX_SHARD_HOST_LOAD=$load HELIX_SHARD_HOST_CORES=$cores SHARD_BUDGET_CAP_X100=$cap \
+            run scripts/shard_budget.sh 300
+        [ "$status" -eq 0 ] && [ "$output" = "$want" ] ||
+            { echo "row: load=$load cores=$cores cap=$cap, want '$want', got '$output'"; return 1; }
+    done <<'EOF'
+0     72 200 300 100 0 72 0
+11700 72 200 492 164 11700 72 0
+600   4  200 525 175 600 4 0
+700   4  200 600 200 700 4 0
+7100  4  200 600 200 7100 4 1
+11700 72 150 450 150 11700 72 1
+EOF
+}
+
+@test "a shard that only a loaded host starves gets the stretched budget" {
+    HANG_SECS=1.5 HANG_SHARD=2 run sweep 3 SHARD_TIMEOUT=1 SHARD_RETRIES=0
+    [ "$status" -ne 0 ]
+    contains "Shard 2 failed (exit 124)" "$output"
+
+    HELIX_SHARD_HOST_LOAD=11700 HELIX_SHARD_HOST_CORES=72 HANG_SECS=1.5 HANG_SHARD=2 \
+        run sweep 3 SHARD_TIMEOUT=1 SHARD_RETRIES=0
+    [ "$status" -eq 0 ]
+    contains "stretches it to 2s" "$output"
+}
+
+@test "a with-token that cannot start still runs its shards" {
+    printf '#!/bin/sh\n[ "$1" = target ] && echo 4 && exit 0\nexit 1\n' > "$HELIX_JOBPOOL"
+    chmod +x "$HELIX_JOBPOOL"
+    run sweep 4
+    [ "$status" -eq 0 ]
+    local i
+    for i in 0 1 2 3; do [ "$(token_of $i "$output")" = none ]; done
+}
+
+@test "a shard crashing after its assertions passed warns, and fails under SHARD_CRASH_FAILS=1" {
+    JOBPOOL=0 CRASH_SHARD=2 run sweep 4
+    [ "$status" -eq 0 ]
+    contains "Shard 2 crashed after its assertions passed (signal 11)" "$output"
+    lacks "One or more test shards failed" "$output"
+    JOBPOOL=0 CRASH_SHARD=2 run sweep 4 SHARD_CRASH_FAILS=1
+    [ "$status" -ne 0 ]
+    contains "Shard 2 crashed after its assertions passed (signal 11)" "$output"
+    contains "One or more test shards failed" "$output"
+}

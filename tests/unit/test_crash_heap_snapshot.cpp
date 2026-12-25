@@ -1,0 +1,72 @@
+// Copyright (C) 2025-2026 356C LLC
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+/**
+ * @file test_crash_heap_snapshot.cpp
+ * @brief The crash record's heap lines survive a crash in the middle of a refresh.
+ *
+ * The main loop refreshes the cached heap snapshot while the process runs, and
+ * a fatal signal can land anywhere inside that refresh. The record must then
+ * carry the last complete snapshot: not a half-written one, and not none.
+ */
+
+#include "crash_test_fixture.h"
+#include "system/crash_handler.h"
+
+#include <csignal>
+
+#include "../catch_amalgamated.hpp"
+#include "hv/json.hpp"
+
+#if defined(__linux__)
+
+namespace {
+
+/// A resident size no real process has while running this test's child.
+constexpr long kMarkerRssKb = 0x5a5a5a;
+
+} // namespace
+
+TEST_CASE_METHOD(
+    CrashTestFixture,
+    "Crash: a crash in the middle of a refresh records the last complete heap snapshot",
+    "[telemetry][crash][heap_snapshot][subprocess]") {
+    const int status = run_child([this] {
+        crash_handler::install(crash_path());
+        crash_handler::refresh_heap_snapshot();
+        // The next refresh, stopped after one field of its storage.
+        crash_handler::detail::open_heap_snapshot_update().rss_kb = kMarkerRssKb;
+        raise(SIGABRT);
+    });
+    require_crash_exit(status, SIGABRT);
+
+    auto result = crash_handler::read_crash_file(crash_path());
+    REQUIRE(result.contains("heap_rss_kb"));
+    const long rss_kb = result["heap_rss_kb"];
+    CHECK(rss_kb != kMarkerRssKb);
+    CHECK(rss_kb > 0);
+}
+
+// A crash on one thread does not stop the main loop on another. Once the crash
+// has started to read the snapshot, a refresh must leave it alone.
+TEST_CASE_METHOD(CrashTestFixture,
+                 "Crash: no refresh replaces the heap snapshot a crash has started to read",
+                 "[telemetry][crash][heap_snapshot][subprocess]") {
+    const int status = run_child([this] {
+        crash_handler::install(crash_path());
+        auto& slot = crash_handler::detail::open_heap_snapshot_update();
+        slot.ts_ms = 1234;
+        slot.rss_kb = kMarkerRssKb;
+        crash_handler::detail::publish_heap_snapshot(slot);
+        crash_handler::detail::hold_heap_snapshot();
+        crash_handler::refresh_heap_snapshot();
+        raise(SIGABRT);
+    });
+    require_crash_exit(status, SIGABRT);
+
+    auto result = crash_handler::read_crash_file(crash_path());
+    REQUIRE(result.contains("heap_rss_kb"));
+    CHECK(result["heap_rss_kb"] == kMarkerRssKb);
+}
+
+#endif // __linux__

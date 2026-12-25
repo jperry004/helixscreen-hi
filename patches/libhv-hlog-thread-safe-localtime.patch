@@ -1,0 +1,31 @@
+diff --git a/base/hlog.c b/base/hlog.c
+index 19a4560..8513ba0 100644
+--- a/base/hlog.c
++++ b/base/hlog.c
+@@ -1,3 +1,15 @@
++/* PATCH NOTE(helixscreen): a -std=c99 build (libhv's default off Linux, or a
++ * caller's own -std) leaves glibc's POSIX declarations hidden. Without this,
++ * localtime_r() below is implicitly declared as returning int and its result
++ * is converted to a garbage pointer - the first tm->tm_year dereference then
++ * segfaults. Must precede every header.
++ */
++#ifndef _WIN32
++#  ifndef _POSIX_C_SOURCE
++#    define _POSIX_C_SOURCE 200809L
++#  endif
++#endif
++
+ #include "hlog.h"
+ 
+ #include <assert.h>
+@@ -114,6 +126,10 @@ static void logger_init(logger_t* logger) {
+ }
+ 
+ logger_t* logger_create() {
++    // Resolve the timezone once, here, while this is still the only thread that
++    // has touched it: tzset_internal() mutates the shared TZ string, and two
++    // threads reaching it through localtime_r() race on that pointer.
++    tzset();
+     init_gmtoff();
+ 
+     logger_t* logger = (logger_t*)malloc(sizeof(logger_t));

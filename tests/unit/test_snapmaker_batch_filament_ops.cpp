@@ -1,0 +1,585 @@
+// Copyright (C) 2025-2026 356C LLC
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Unit tests for batch filament load/unload on parallel-toolhead printers.
+//
+// AmsBackendSnapmaker::batch_feed_gcode is the pure script builder: one
+// multi-line AUTO_FEEDING script covering every requested head, in the order
+// given. The firmware's FEED_AUTO serializes channels itself (a single
+// process-wide channel_active gate), and Moonraker holds the script response
+// until the whole script has run, so one script IS the sequencer.
+//
+// The batch rides AmsSubscriptionBackend::run_filament_op like the per-slot
+// ops, so it inherits the claim (exactly one filament op in flight, batch or
+// not) and the print-active refusal. The gate tests here pin that inheritance.
+
+#include "ui_ams_sidebar.h"
+#include "ui_modal.h"
+
+#include "../lvgl_test_fixture.h"
+#include "../lvgl_ui_test_fixture.h"
+#include "../test_helpers/print_state_test_drivers.h"
+#include "../test_helpers/snapmaker_test_access.h"
+#include "ams_backend.h"
+#include "ams_backend_happy_hare.h"
+#include "ams_backend_snapmaker.h"
+#include "ams_error.h"
+#include "ams_types.h"
+#include "app_globals.h"
+#include "core/update_queue.h"
+#include "helix-xml/src/xml/lv_xml.h"
+#include "lvgl.h"
+#include "moonraker_api_mock.h"
+#include "moonraker_client_mock.h"
+#include "printer_state.h"
+#include "test_helpers/ams_sidebar_xml.h"
+#include "test_helpers/backend_harness.h"
+#include "test_helpers/registered_backend.h"
+#include "test_helpers/scoped_language.h"
+
+#include <condition_variable>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "../catch_amalgamated.hpp"
+
+using helix::AmsError;
+using helix::AmsErrorHelper;
+using helix::AmsResult;
+
+namespace {
+
+using namespace std::chrono_literals;
+
+/// A subscription backend that has not opted into batch ops, with the started
+/// half of the gate satisfied so the refusal under test is the batch one.
+class BatchlessBackend : public helix::AmsBackendHappyHare {
+  public:
+    BatchlessBackend() : helix::AmsBackendHappyHare(nullptr, nullptr) {
+        running_.store(true);
+    }
+};
+
+/// Parks its do_load_filament entrant until released, so a test can observe a
+/// second op against a filament-op claim that is genuinely held. The 5s escape
+/// hatch keeps a regression from wedging the suite.
+class ClaimParkingBackend : public helix::AmsBackendSnapmaker {
+  public:
+    ClaimParkingBackend() : helix::AmsBackendSnapmaker(nullptr, nullptr) {
+        running_.store(true);
+    }
+
+    void wait_for_parked_hook() {
+        std::unique_lock<std::mutex> lock(m_);
+        REQUIRE(cv_.wait_for(lock, 5s, [this] { return entered_; }));
+    }
+
+    void release_hook() {
+        std::lock_guard<std::mutex> lock(m_);
+        release_ = true;
+        cv_.notify_all();
+    }
+
+  protected:
+    AmsError do_load_filament(int /*slot_index*/) override {
+        std::unique_lock<std::mutex> lock(m_);
+        entered_ = true;
+        cv_.notify_all();
+        cv_.wait_for(lock, 5s, [this] { return release_; });
+        return AmsErrorHelper::success();
+    }
+
+  private:
+    std::mutex m_;
+    std::condition_variable cv_;
+    bool entered_ = false;
+    bool release_ = false;
+};
+
+/// The mock plumbing every batch test drives: a Voron client/API pair plus
+/// the per-channel feeder feeding and the gcode-history reads. Mixed into the
+/// fixture that supplies the LVGL level, so the picker-modal tests (full XML
+/// registration) and the backend tests (bare LVGL) share one setup.
+struct BatchMockHarness {
+    BatchMockHarness() : mock_client(MoonrakerClientMock::PrinterType::VORON_24) {
+        state.init_subjects(false);
+        api = std::make_unique<MoonrakerAPIMock>(mock_client, state);
+    }
+
+    void set_print_state(helix::PrintJobState s) {
+        helix::test::set_wire_state(state, s);
+    }
+
+    /// A started, idle Snapmaker backend through the production factory, with
+    /// the gcode history cleared — the state the batch is measured in.
+    std::unique_ptr<helix::AmsBackend> snapmaker() {
+        auto backend =
+            helix::AmsBackend::create(helix::AmsType::SNAPMAKER, api.get(), &mock_client);
+        REQUIRE(backend != nullptr);
+        REQUIRE(backend->start().success());
+        REQUIRE(backend->get_current_action() == helix::AmsAction::IDLE);
+        mock_client.clear_gcode_script_history();
+        return backend;
+    }
+
+    /// Drain UpdateQueue before reading history: several dispatch paths hop to
+    /// the main thread before their send, and without draining "nothing was
+    /// sent" could just mean "not sent yet".
+    const std::vector<std::string>& sent_gcodes() {
+        helix::ui::UpdateQueue::instance().drain();
+        return mock_client.gcode_script_history();
+    }
+
+    /// A registered Snapmaker backend with the concrete type visible, for
+    /// tests that reach what only AmsBackendSnapmaker exposes. Registered
+    /// through AmsState so lane funnels accept its lane ids, and handed the
+    /// mock client/api pair so a dispatch through it records its script.
+    helix::test::WiredBackend<helix::AmsBackendSnapmaker>& backend() {
+        if (!raw_backend_) {
+            raw_backend_ =
+                std::make_unique<helix::test::RegisteredWired<helix::AmsBackendSnapmaker>>(
+                    api.get());
+        }
+        return **raw_backend_;
+    }
+
+    /// Feed one raw JSON status frame to the backend's status handler — the
+    /// same entry point the WebSocket drives.
+    void feed_status(const std::string& json_text) {
+        backend().fire_status(nlohmann::json::parse(json_text));
+    }
+
+    /// One frame carrying the feeder channel and its motion sensor — the two
+    /// objects slot_op_eligibility answers from. The sensor reads enabled, as
+    /// it does on the rig; the SensorDisabled section re-feeds it false.
+    void set_channel(int slot, const char* state, const char* error, bool detected, bool module,
+                     bool no_auto) {
+        nlohmann::json frame = {
+            {"filament_feed " + std::string(slot < 2 ? "left" : "right"),
+             {{"extruder" + std::to_string(slot),
+               {{"channel_state", state},
+                {"channel_error", error},
+                {"filament_detected", detected},
+                {"module_exist", module},
+                {"disable_auto", no_auto}}}}},
+            {"filament_motion_sensor e" + std::to_string(slot) + "_filament", {{"enabled", true}}},
+        };
+        feed_status(frame.dump());
+    }
+
+    MoonrakerClientMock mock_client;
+    helix::PrinterState state;
+    std::unique_ptr<MoonrakerAPIMock> api;
+    std::unique_ptr<helix::test::RegisteredWired<helix::AmsBackendSnapmaker>> raw_backend_;
+};
+
+struct BatchFixture : public LVGLTestFixture, public BatchMockHarness {};
+
+/// Full production XML registration (LVGLUITestFixture registers every
+/// component), so BatchFilamentModal::show_owned() builds its picker from
+/// batch_filament_modal.xml on the same mock plumbing.
+struct BatchModalFixture : public LVGLUITestFixture, public BatchMockHarness {};
+
+/// The picker's dialog on the modal stack, or fail naming what is missing.
+lv_obj_t* picker_dialog() {
+    lv_obj_t* dialog = Modal::get_top();
+    REQUIRE(dialog != nullptr);
+    return dialog;
+}
+
+/// Whether row @p key's checkbox is ticked. Rows are `item_<key>` with a
+/// child checkbox named `check` (UiMultiselect's shape).
+bool row_checked(lv_obj_t* dialog, const char* key) {
+    lv_obj_t* row = lv_obj_find_by_name(dialog, ("item_" + std::string(key)).c_str());
+    REQUIRE(row != nullptr);
+    lv_obj_t* check = lv_obj_find_by_name(row, "check");
+    REQUIRE(check != nullptr);
+    return lv_obj_has_state(check, LV_STATE_CHECKED);
+}
+
+void click(lv_obj_t* dialog, const char* button) {
+    lv_obj_t* btn = lv_obj_find_by_name(dialog, button);
+    REQUIRE(btn != nullptr);
+    lv_obj_send_event(btn, LV_EVENT_CLICKED, nullptr);
+}
+
+} // namespace
+
+// batch_feed_gcode — the pure script builder
+
+TEST_CASE("Snapmaker batch_feed_gcode builds one script for every slot, in order",
+          "[snapmaker][batch]") {
+    struct Row {
+        std::vector<int> slots;
+        bool load;
+        bool batch_macro;
+        const char* script;
+    };
+    const Row rows[] = {
+        {{2, 0, 3},
+         true,
+         false,
+         "AUTO_FEEDING EXTRUDER=2 LOAD=1\n"
+         "AUTO_FEEDING EXTRUDER=0 LOAD=1\n"
+         "AUTO_FEEDING EXTRUDER=3 LOAD=1"},
+        {{1, 3},
+         false,
+         false,
+         "AUTO_FEEDING EXTRUDER=1 UNLOAD=1\n"
+         "AUTO_FEEDING EXTRUDER=3 UNLOAD=1"},
+        {{}, true, false, ""},
+        {{0, 2, 3},
+         true,
+         true,
+         "AUTO_FEEDING_BATCH ACTION=START\n"
+         "AUTO_FEEDING_BATCH ACTION=DOING EXTRUDER=0 LOAD=1 NEXT_EXTRUDER=2\n"
+         "AUTO_FEEDING_BATCH ACTION=DOING EXTRUDER=2 LOAD=1 NEXT_EXTRUDER=3\n"
+         "AUTO_FEEDING_BATCH ACTION=DOING EXTRUDER=3 LOAD=1\n"
+         "AUTO_FEEDING_BATCH ACTION=END"},
+        {{1, 3},
+         false,
+         true,
+         "AUTO_FEEDING_BATCH ACTION=START\n"
+         "AUTO_FEEDING_BATCH ACTION=DOING EXTRUDER=1 UNLOAD=1 NEXT_EXTRUDER=3\n"
+         "AUTO_FEEDING_BATCH ACTION=DOING EXTRUDER=3 UNLOAD=1\n"
+         "AUTO_FEEDING_BATCH ACTION=END"},
+    };
+    for (const Row& r : rows) {
+        CAPTURE(r.slots, r.load, r.batch_macro);
+        CHECK(helix::AmsBackendSnapmaker::batch_feed_gcode(r.slots, r.load, r.batch_macro) ==
+              r.script);
+    }
+}
+
+// The shared gate: capability, claim, print refusal
+
+TEST_CASE_METHOD(BatchFixture, "A batch is refused busy while another filament op holds the claim",
+                 "[ams][batch][threading]") {
+    ClaimParkingBackend backend;
+
+    // Hold the claim from a second thread via a per-slot op parked inside its
+    // hook. api_ is null so refuse_if_printing() short-circuits and the worker
+    // never touches LVGL.
+    std::thread holder([&] { (void)backend.load_filament(0); });
+    backend.wait_for_parked_hook();
+
+    const AmsError refused = backend.load_filament_batch({1});
+    CHECK(refused.result == AmsResult::BUSY);
+
+    backend.release_hook();
+    holder.join();
+
+    // The refusal must not have leaked a claim. A wedged one would answer BUSY
+    // again; reaching do_filament_batch's null-api refusal instead proves the
+    // batch was genuinely admitted through the gate the second time.
+    REQUIRE(backend.load_filament_batch({1}).result == AmsResult::NOT_CONNECTED);
+}
+
+// batch cursor — the progress line the channel parse renders per head
+
+TEST_CASE_METHOD(BatchFixture, "A finished batch leaves no progress line behind",
+                 "[snapmaker][batch][i18n]") {
+    helix::SnapmakerTestAccess::set_batch_plan(backend(), {0, 1}, /*load=*/true, "Load", "of");
+
+    SECTION("mid-batch, the line names the head now in progress") {
+        set_channel(0, "load_finish", "ok", /*detected=*/true, /*module=*/true, /*no_auto=*/false);
+        CHECK(backend().batch_plan().cursor == 1);
+        CHECK(backend().batch_plan().active);
+        CHECK(backend().get_system_info().operation_detail == "Load 2 of 2");
+        helix::ScopedLanguage fr("fr");
+        backend().refresh_translated_texts();
+        CHECK(backend().get_system_info().operation_detail == "Charger 2 de 2");
+    }
+
+    SECTION("the final head verifies and clears the line") {
+        set_channel(0, "load_finish", "ok", true, true, false);
+        set_channel(1, "load_finish", "ok", true, true, false);
+        CHECK(backend().batch_plan().cursor == 2);
+        CHECK_FALSE(backend().batch_plan().active);
+        CHECK(backend().get_system_info().operation_detail.empty());
+    }
+}
+
+TEST_CASE_METHOD(BatchFixture, "A batch head whose unload settles in one frame still verifies",
+                 "[snapmaker][batch][action_state]") {
+    helix::SnapmakerTestAccess::set_batch_plan(backend(), {2, 3}, /*load=*/false, "Unload", "of");
+
+    auto frame = [](const char* state, const char* action_state, bool detected) {
+        return nlohmann::json{{"filament_feed right",
+                               {{"extruder2",
+                                 {{"channel_state", state},
+                                  {"channel_action_state", action_state},
+                                  {"filament_detected", detected}}}}}}
+            .dump();
+    };
+    feed_status(frame("unload_doing", "unload_doing", true));
+    REQUIRE(backend().batch_plan().cursor == 0);
+
+    feed_status(frame("wait_insert", "unload_finish", false));
+    CHECK(backend().batch_plan().cursor == 1);
+    CHECK(backend().batch_plan().active);
+}
+
+// The script can end (abort, lost response, a feeder wedging) without the cursor head
+// reaching a terminal state; the doing=false frame then carries no channel evidence.
+TEST_CASE_METHOD(BatchFixture,
+                 "A batch unload's working head is the cursor head, not the carriage tool",
+                 "[snapmaker][batch][ams]") {
+    feed_status(R"({"toolhead":{"extruder":"extruder3"}})");
+    set_channel(3, "load_finish", "ok", /*detected=*/true, /*module=*/true, /*no_auto=*/false);
+    auto info = [this] { return backend().get_system_info(); };
+    REQUIRE(info().current_slot == 3);
+    REQUIRE(info().units[0].get_slot(3)->status == helix::SlotStatus::LOADED);
+
+    helix::SnapmakerTestAccess::set_batch_macro_object(backend(), "gcode_macro AUTO_FEEDING_BATCH");
+    helix::SnapmakerTestAccess::set_batch_plan(backend(), {1, 3}, /*load=*/false, "Unload", "of");
+    set_channel(1, "unload_homing", "ok", true, true, false);
+    CHECK(info().operation_working_slot == 1);
+
+    // A toolhead-only delta mid-batch carries no channel evidence: nothing moves,
+    // and slot 3 does not flap through a demote/re-promote cycle.
+    feed_status(R"({"toolhead":{"extruder":"extruder3"}})");
+    CHECK(info().operation_working_slot == 1);
+    CHECK(info().current_slot == 3);
+    CHECK(info().units[0].get_slot(3)->status == helix::SlotStatus::LOADED);
+
+    set_channel(1, "unload_finish", "ok", true, true, false);
+    set_channel(3, "unload_homing", "ok", true, true, false);
+    CHECK(info().operation_working_slot == 3);
+    CHECK(info().current_slot == 3);
+
+    // The plan, not the channel that happened to speak, says which head is being worked.
+    helix::SnapmakerTestAccess::set_batch_plan(backend(), {0, 2}, /*load=*/true, "Load", "of");
+    set_channel(2, "load_feeding", "ok", true, true, false);
+    CHECK(info().operation_working_slot == 0);
+
+    helix::AmsState::instance().init_subjects(true);
+    helix::AmsState::instance().sync_from_backend();
+    lv_subject_t* header = lv_xml_get_subject(nullptr, "ams_current_slot_text");
+    REQUIRE(header != nullptr);
+    CHECK(std::string(lv_subject_get_string(header)) ==
+          helix::ui::lane_label(backend().lane_noun(), 0));
+
+    feed_status(R"({"gcode_macro AUTO_FEEDING_BATCH":{"doing":false}})");
+    CHECK_FALSE(backend().batch_plan().active);
+    CHECK(info().operation_working_slot == -1);
+    CHECK(info().current_slot == 3);
+    helix::AmsState::instance().sync_from_backend();
+    CHECK(std::string(lv_subject_get_string(header)) ==
+          helix::ui::lane_label(backend().lane_noun(), 3));
+}
+
+TEST_CASE_METHOD(BatchFixture, "A standalone unload's working head names only the header",
+                 "[snapmaker][batch][ams]") {
+    // The card, filament_loaded and the Spoolman active spool describe the
+    // carriage; only the header follows the head an unload is working on.
+    feed_status(R"({"toolhead":{"extruder":"extruder3"}})");
+    REQUIRE(backend().get_system_info().current_slot == 3);
+    helix::ams::FilamentSlotOverride blue;
+    blue.color_rgb = 0x0000FF;
+    blue.color_set = true;
+    helix::ams::FilamentSlotOverride red;
+    red.color_rgb = 0xFF0000;
+    red.color_set = true;
+    helix::SnapmakerTestAccess::seed_override(backend(), 3, blue);
+    helix::SnapmakerTestAccess::seed_override(backend(), 1, red);
+    // The carriage head latched loaded, as on the rig.
+    set_channel(3, "load_finish", "ok", /*detected=*/true, /*module=*/true, /*no_auto=*/false);
+
+    auto& ams = helix::AmsState::instance();
+    ams.init_subjects(true);
+    ams.sync_from_backend();
+    lv_subject_t* color = ams.get_current_color_subject();
+    lv_subject_t* header = lv_xml_get_subject(nullptr, "ams_current_slot_text");
+    REQUIRE(header != nullptr);
+    const int card_at_rest = lv_subject_get_int(color);
+    REQUIRE(card_at_rest == 0x0000FF);
+
+    set_channel(1, "unload_homing", "ok", /*detected=*/true, /*module=*/true, /*no_auto=*/false);
+    ams.sync_from_backend();
+    CHECK(backend().get_system_info().operation_working_slot == 1);
+    CHECK(backend().get_system_info().current_slot == 3);
+    const std::string working_header = helix::ui::lane_label(backend().lane_noun(), 1);
+    CHECK(std::string(lv_subject_get_string(header)) == working_header);
+    CHECK(lv_subject_get_int(color) == card_at_rest);
+
+    // A repeat sync mid-op does not flash the carriage slot through the header.
+    int notifications = 0;
+    lv_observer_t* obs = lv_subject_add_observer(
+        header,
+        [](lv_observer_t* o, lv_subject_t*) { ++*static_cast<int*>(lv_observer_get_user_data(o)); },
+        &notifications);
+    notifications = 0; // adding an observer notifies it once
+    ams.sync_from_backend();
+    lv_observer_delete(obs);
+    CHECK(notifications == 0);
+
+    // A toolhead-only delta mid-op carries no channel evidence.
+    feed_status(R"({"toolhead":{"extruder":"extruder3"}})");
+    CHECK(backend().get_system_info().operation_working_slot == 1);
+
+    // At rest no head is being worked.
+    set_channel(1, "unload_finish", "ok", true, true, false);
+    CHECK(backend().get_system_info().operation_working_slot == -1);
+    CHECK(backend().get_system_info().current_slot == 3);
+}
+
+TEST_CASE_METHOD(BatchFixture, "AmsState answers whether any backend has a batch in flight",
+                 "[snapmaker][batch][ams]") {
+    // Asked from the WebSocket thread at connect, so it must answer from
+    // inside AmsState rather than hand out backend pointers.
+    auto& ams = helix::AmsState::instance();
+    ams.clear_backends();
+    CHECK_FALSE(ams.any_filament_batch_in_flight());
+
+    ams.add_backend(std::make_unique<BatchlessBackend>());
+    auto snapmaker = std::make_unique<helix::AmsBackendSnapmaker>(nullptr, nullptr);
+    auto* second = snapmaker.get();
+    ams.add_backend(std::move(snapmaker));
+    CHECK_FALSE(ams.any_filament_batch_in_flight());
+
+    // The live batch sits on the SECOND backend: every backend is asked.
+    helix::SnapmakerTestAccess::set_batch_plan(*second, {0}, /*load=*/true, "Load", "of");
+    CHECK(ams.any_filament_batch_in_flight());
+
+    ams.clear_backends();
+    CHECK_FALSE(ams.any_filament_batch_in_flight());
+}
+
+// The head picker, opened by the sidebar's Load and Unload buttons
+
+namespace {
+/// Builds the production sidebar inside a panel, the way ams_panel.xml does,
+/// so the static callbacks reach this instance.
+struct PickerSidebar {
+    PickerSidebar(lv_obj_t* screen, helix::PrinterState& state) {
+        helix::AmsState::instance().init_subjects(true);
+        helix::AmsState::instance().sync_from_backend();
+        helix::test::register_ams_sidebar_xml();
+        panel = lv_obj_create(screen);
+        const char* attrs[] = {"name", "ams_operation_sidebar", nullptr};
+        root = static_cast<lv_obj_t*>(lv_xml_create(panel, "ams_sidebar", attrs));
+        REQUIRE(root != nullptr);
+        sidebar = std::make_unique<helix::ui::AmsOperationSidebar>(state);
+        REQUIRE(sidebar->setup(panel));
+    }
+    ~PickerSidebar() {
+        sidebar.reset(); // cancel the stall watchdog before the tree goes
+        lv_obj_delete(panel);
+    }
+    lv_obj_t* button(const char* name) const {
+        lv_obj_t* btn = lv_obj_find_by_name(root, name);
+        REQUIRE(btn != nullptr);
+        return btn;
+    }
+    lv_obj_t* panel = nullptr;
+    lv_obj_t* root = nullptr;
+    std::unique_ptr<helix::ui::AmsOperationSidebar> sidebar;
+};
+
+void tick_row(lv_obj_t* dialog, int head) {
+    lv_obj_t* row = lv_obj_find_by_name(dialog, ("item_" + std::to_string(head)).c_str());
+    REQUIRE(row != nullptr);
+    lv_obj_send_event(row, LV_EVENT_CLICKED, nullptr);
+}
+} // namespace
+
+TEST_CASE_METHOD(BatchModalFixture,
+                 "A running op refuses to open the picker from either sidebar button",
+                 "[snapmaker][batch][ams][sidebar]") {
+    // The buttons are disabled through gating subjects, but the refusal must
+    // not live only there: a tap can land in the window between an op starting
+    // and the disabled binding catching up, so each entry re-checks. This test
+    // drives the real sidebar XML because that wiring is the regression.
+    REQUIRE(backend().start().success());
+    PickerSidebar ui(test_screen(), BatchMockHarness::state);
+    REQUIRE(Modal::get_top() == nullptr);
+
+    // Busy with the gating subjects still settled idle: the tap arrives in
+    // that window, so the handler's own re-check is the only refusal left.
+    set_channel(0, "load_feeding", "ok", /*detected=*/true, /*module=*/true, /*no_auto=*/false);
+    REQUIRE(backend().get_system_info().is_busy());
+
+    auto tap_expects_no_picker = [this](lv_obj_t* btn) {
+        lv_obj_send_event(btn, LV_EVENT_CLICKED, nullptr);
+        lv_obj_t* top = Modal::get_top();
+        CHECK(top == nullptr);
+        if (top) {
+            Modal::hide(top);
+            process_lvgl(200); // free the one-shot instance
+        }
+    };
+
+    // Several heads: Unload is the picker button; the one-tap one hides.
+    CHECK(lv_obj_is_hidden(ui.button("btn_unload")));
+    CHECK_FALSE(lv_obj_is_hidden(ui.button("btn_batch_unload")));
+    tap_expects_no_picker(ui.button("btn_batch_unload"));
+    tap_expects_no_picker(ui.button("btn_load"));
+}
+
+TEST_CASE_METHOD(BatchModalFixture,
+                 "The picker hands its heads to the sidebar, which batches several; Cancel sends "
+                 "nothing",
+                 "[snapmaker][batch][ams][sidebar]") {
+    REQUIRE(backend().start().success());
+    mock_client.clear_gcode_script_history();
+
+    struct Row {
+        const char* channel_state;
+        const char* button;
+        std::vector<int> pick;
+        const char* script;
+    };
+    const Row rows[] = {
+        {"preload_finish",
+         "btn_load",
+         {0, 1, 2, 3},
+         "AUTO_FEEDING EXTRUDER=0 LOAD=1\n"
+         "AUTO_FEEDING EXTRUDER=1 LOAD=1\n"
+         "AUTO_FEEDING EXTRUDER=2 LOAD=1\n"
+         "AUTO_FEEDING EXTRUDER=3 LOAD=1"},
+        {"load_finish",
+         "btn_batch_unload",
+         {1, 3},
+         "AUTO_FEEDING EXTRUDER=1 UNLOAD=1\n"
+         "AUTO_FEEDING EXTRUDER=3 UNLOAD=1"},
+    };
+    const Row row = GENERATE_REF(from_range(std::begin(rows), std::end(rows)));
+
+    SECTION("the picked heads go out as one script") {
+        for (int slot = 0; slot < 4; ++slot) {
+            set_channel(slot, row.channel_state, "ok", /*detected=*/true, /*module=*/true,
+                        /*no_auto=*/false);
+        }
+        PickerSidebar ui(test_screen(), BatchMockHarness::state);
+        lv_obj_send_event(ui.button(row.button), LV_EVENT_CLICKED, nullptr);
+        lv_obj_t* dialog = picker_dialog();
+        for (int head = 0; head < 4; ++head) {
+            const bool want = std::find(row.pick.begin(), row.pick.end(), head) != row.pick.end();
+            if (row_checked(dialog, std::to_string(head).c_str()) != want) {
+                tick_row(dialog, head);
+            }
+        }
+        click(dialog, "btn_primary");
+        CHECK(mock_client.last_send_script() == row.script);
+        process_lvgl(200); // free the one-shot instance
+    }
+    SECTION("empty feeders are not preselected, and Cancel sends nothing") {
+        for (int slot = 0; slot < 4; ++slot) {
+            set_channel(slot, "idle", "ok", /*detected=*/false, /*module=*/true,
+                        /*no_auto=*/false);
+        }
+        PickerSidebar ui(test_screen(), BatchMockHarness::state);
+        lv_obj_send_event(ui.button("btn_load"), LV_EVENT_CLICKED, nullptr);
+        lv_obj_t* dialog = picker_dialog();
+        for (int slot = 0; slot < 4; ++slot) {
+            CHECK_FALSE(row_checked(dialog, std::to_string(slot).c_str()));
+        }
+        click(dialog, "btn_secondary");
+        CHECK(sent_gcodes().empty());
+        process_lvgl(200);
+    }
+}

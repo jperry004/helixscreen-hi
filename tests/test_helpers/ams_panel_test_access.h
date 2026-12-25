@@ -1,0 +1,78 @@
+// Copyright (C) 2025-2026 356C LLC
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+
+#include "ui_panel_ams.h"
+#include "ui_panel_ams_overview.h"
+
+namespace helix {
+
+/// What a closed AMS panel keeps running, for the keep-alive tests.
+class AmsPanelTestAccess {
+  public:
+    /// Stand in the memory reading a close samples. Pass
+    /// helix::get_system_memory_info to put the real one back.
+    static void set_memory_info_source(helix::MemoryInfo (*source)()) {
+        AmsPanel::memory_info_source_ = source;
+    }
+
+    static bool is_open(const AmsPanel& p) {
+        return p.open_;
+    }
+    static bool has_sidebar(const AmsPanel& p) {
+        return p.sidebar_ != nullptr;
+    }
+    static helix::ui::AmsOperationSidebar* sidebar(AmsPanel& p) {
+        return p.sidebar_.get();
+    }
+    static lv_obj_t* path_canvas(const AmsPanel& p) {
+        return p.path_canvas_;
+    }
+    static helix::ui::BypassSpoolWidgets& bypass(AmsPanel& p) {
+        return p.bypass_widgets_;
+    }
+    /// The bypass node's state pushed to its widgets, as a backend change does.
+    static void sync_bypass(AmsPanel& p) {
+        p.update_bypass_spool_from_state();
+    }
+    /// A tap on the path canvas's head for @p slot, as the canvas hit-test reports it.
+    static void tap_toolhead(AmsPanel& p, int slot) {
+        AmsPanel::on_path_toolhead_clicked(slot, &p);
+    }
+    /// A tap on the path canvas's tube or spool for @p slot.
+    static void tap_lane(AmsPanel& p, int slot) {
+        AmsPanel::on_path_slot_clicked(slot, &p);
+    }
+    static bool context_menu_open(const AmsPanel& p) {
+        return p.context_menu_ && p.context_menu_->is_visible();
+    }
+    static bool is_open(const AmsOverviewPanel& p) {
+        return p.open_;
+    }
+    static const std::vector<helix::ui::UnitPage>& pages(const AmsOverviewPanel& p) {
+        return p.pages_;
+    }
+    static int shown_unit_position(const AmsOverviewPanel& p) {
+        return p.shown_unit_pos_;
+    }
+    static lv_obj_t* path_canvas(const AmsOverviewPanel& p) {
+        return p.detail_path_canvas_;
+    }
+    static std::vector<lv_obj_t*> unit_cards(const AmsOverviewPanel& p) {
+        std::vector<lv_obj_t*> out;
+        for (const auto& uc : p.unit_cards_)
+            out.push_back(uc.card);
+        return out;
+    }
+    static std::vector<int> unit_card_units(const AmsOverviewPanel& p) {
+        std::vector<int> out;
+        for (const auto& uc : p.unit_cards_)
+            out.push_back(uc.unit_index);
+        return out;
+    }
+    static bool in_unit_view(const AmsOverviewPanel& p) {
+        return p.unit_view_active_;
+    }
+};
+
+} // namespace helix

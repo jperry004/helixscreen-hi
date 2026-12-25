@@ -1,0 +1,348 @@
+// Copyright (C) 2025-2026 356C LLC
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+/**
+ * @file test_afc_toolchanger_from_status.cpp
+ * @brief Toolchanger discovery from the payload the status subscription really sends.
+ *
+ * AFC emits no `system` object on the status subscription (only on the webhook
+ * surface, which is never called), so the extruder list comes from the flat
+ * top-level `AFC.extruders` array. `AFC.system` is still parsed where it is
+ * present: it carries more and stays authoritative.
+ */
+
+#include "ams_backend_afc.h"
+#include "ams_tool_park.h"
+#include "ams_types.h"
+#include "test_helpers/afc_test_access.h"
+
+#include <algorithm>
+#include <any>
+#include <array>
+#include <string>
+#include <vector>
+
+#include "../catch_amalgamated.hpp"
+
+using namespace helix;
+
+// Status payload in, toolchanger G-code out (#1200). The only input is a status frame.
+
+namespace helix {
+
+/// Four lanes, gcode captured, driven only by fed status frames.
+class AfcStatusDispatchHelper : public AmsBackendAfc {
+  public:
+    explicit AfcStatusDispatchHelper(std::vector<std::string> names = {"lane1", "lane2", "lane3",
+                                                                       "lane4"})
+        : AmsBackendAfc(nullptr, nullptr) {
+        // initialize_slots() gives every lane mapped_tool == slot_index and
+        // status UNKNOWN, which is what a freshly subscribed backend holds
+        // before the per-lane AFC_stepper frames land.
+        AfcTestAccess::initialize_slots(*this, names);
+        running_ = true;
+    }
+
+    void feed_afc(const nlohmann::json& afc) {
+        nlohmann::json params;
+        params["AFC"] = afc;
+        feed(params);
+    }
+
+    /// Feed a whole status frame: the AFC object plus any per-lane objects.
+    void feed(const nlohmann::json& params) {
+        nlohmann::json notification;
+        notification["params"] = nlohmann::json::array({params, 0.0});
+        handle_status_update(notification);
+    }
+
+    AmsError execute_gcode(const std::string& gcode) override {
+        captured.push_back(gcode);
+        return AmsErrorHelper::success();
+    }
+
+    // Filament operations reach the wire through the completion-callback form
+    // (dispatch_operation -> ensure_homed_then -> execute_gcode(gcode, cb)).
+    // Overriding only the 1-arg form captures nothing and the dispatch fails
+    // with "MoonrakerAPI not available".
+    AmsError execute_gcode(const std::string& gcode,
+                           helix::SharedCallback<void()> on_complete) override {
+        captured.push_back(gcode);
+        pending_macro_ack = std::move(on_complete);
+        return AmsErrorHelper::success();
+    }
+
+    helix::SharedCallback<void()> pending_macro_ack;
+
+    [[nodiscard]] bool sent(const std::string& gcode) const {
+        return std::find(captured.begin(), captured.end(), gcode) != captured.end();
+    }
+
+    [[nodiscard]] bool has_action(const std::string& id) const {
+        auto actions = get_device_actions();
+        return std::any_of(actions.begin(), actions.end(),
+                           [&](const helix::printer::DeviceAction& a) { return a.id == id; });
+    }
+
+    std::vector<std::string> captured;
+};
+} // namespace helix
+
+namespace {
+
+/// The base frame every topology below shares. No `system` key, because
+/// get_status() does not emit one — and deliberately NO `units` key either, so
+/// nothing inherits a toolchanger by accident. Callers opt in explicitly.
+nlohmann::json base_status(const std::vector<std::string>& extruders) {
+    return nlohmann::json{{"current_state", "Idle"},
+                          {"lanes", nlohmann::json::array({"lane1", "lane2", "lane3", "lane4"})},
+                          {"extruders", extruders},
+                          {"hubs", nlohmann::json::array({"Turtle_1"})}};
+}
+
+} // namespace
+
+namespace {
+
+/// A two-extruder AFC TOOLCHANGER, with the standalone toolheads AFC publishes
+/// as a `Toolchanger` unit. Each head carries its own lane, so the unit keeps
+/// `len(unit.lanes) > 0` and survives AFC's units filter (AFC.py v1.2.0:2554).
+nlohmann::json toolchanger_status() {
+    nlohmann::json j = base_status({"extruder", "extruder1"});
+    j["units"] = nlohmann::json::array({"Toolchanger TC_1"});
+    return j;
+}
+
+/// The toolchanger frame with each lane's own object, as the subscription
+/// delivers it: AFC_stepper publishes the lane's T number (`map`) and the
+/// head it feeds (`extruder`). The T numbers are interleaved across the heads
+/// so a tool change has to read them rather than count extruders.
+nlohmann::json toolchanger_frame() {
+    nlohmann::json params;
+    params["AFC"] = toolchanger_status();
+    const std::vector<std::array<const char*, 3>> lanes{{"lane1", "T1", "extruder1"},
+                                                        {"lane2", "T0", "extruder"},
+                                                        {"lane3", "T2", "extruder"},
+                                                        {"lane4", "T3", "extruder1"}};
+    for (const auto& [lane, map, extruder] : lanes) {
+        params[std::string("AFC_stepper ") + lane] = {{"map", map}, {"extruder", extruder}};
+    }
+    return params;
+}
+
+/// A plain single-extruder BoxTurtle. One extruder, no toolchanger.
+nlohmann::json single_extruder_status() {
+    nlohmann::json j = base_status({"extruder"});
+    j["units"] = nlohmann::json::array({"Box_Turtle Turtle_1"});
+    return j;
+}
+
+/// TWO extruders and NO toolchanger — IDEX, or two standalone toolheads driven
+/// by their own [AFC_extruder] sections.
+nlohmann::json multi_extruder_no_toolchanger_status() {
+    nlohmann::json j = base_status({"extruder", "extruder1"});
+    j["units"] = nlohmann::json::array({"Box_Turtle Turtle_1"});
+    return j;
+}
+
+} // namespace
+
+TEST_CASE("AFC load and tool change name the lane or T number on every topology",
+          "[ams][afc][toolchanger][status][1200][1824][1850][head-identity]") {
+    // AFC owns lane -> extruder and T -> lane, so a load names the lane on
+    // every topology. A tool change sends T{n} except on a toolchanger, where
+    // it only mounts the head that T number's lane feeds.
+    const std::vector<std::pair<const char*, nlohmann::json>> frames{
+        {"toolchanger", toolchanger_frame()},
+        {"single extruder", {{"AFC", single_extruder_status()}}},
+        {"multi-extruder, no toolchanger", {{"AFC", multi_extruder_no_toolchanger_status()}}}};
+
+    for (const auto& [label, frame] : frames) {
+        CAPTURE(label);
+
+        AfcStatusDispatchHelper load;
+        load.feed(frame);
+        REQUIRE(load.load_filament(1));
+        CHECK(load.captured == std::vector<std::string>{"CHANGE_TOOL LANE=lane2"});
+
+        AfcStatusDispatchHelper change;
+        change.feed(frame);
+        // A generated print mounts a head the same way, without a filament
+        // change (the PA tower).
+        const std::string select = change.head_select_gcode(1);
+        REQUIRE(change.change_tool(1));
+        if (std::string(label) == "toolchanger") {
+            CHECK(change.captured == std::vector<std::string>{"AFC_SELECT_TOOL TOOL=extruder1"});
+            CHECK(select == "AFC_SELECT_TOOL TOOL=extruder1");
+        } else {
+            CHECK(change.captured == std::vector<std::string>{"T1"});
+            CHECK(select == "T1");
+        }
+    }
+}
+
+TEST_CASE("Per-extruder controls name their own head, in the frame's extruder order",
+          "[ams][afc][toolchanger][status][1200][head-identity]") {
+    // A list that is not in name order: sorting it would silently swap the _T0 and _T1
+    // controls, and the screen labels each by its `extruder`.
+    AfcStatusDispatchHelper afc;
+    nlohmann::json frame = toolchanger_status();
+    frame["extruders"] = nlohmann::json::array({"extruder_b", "extruder_a"});
+    afc.feed_afc(frame);
+
+    REQUIRE(afc.execute_device_action("led_extruder_T0"));
+    CHECK(afc.sent("AFC_SET_EXTRUDER_LED EXTRUDER=extruder_b TURN_ON=1"));
+
+    const auto actions = afc.get_device_actions();
+    const std::pair<const char*, const char*> rows[] = {
+        {"led_extruder_T0", "extruder_b"},    {"bowden_T0", "extruder_b"},
+        {"bowden_T1", "extruder_a"},          {"tool_stn_T0", "extruder_b"},
+        {"tool_stn_unload_T1", "extruder_a"}, {"tool_sensor_after_extruder_T1", "extruder_a"},
+    };
+    for (const auto& [id, head] : rows) {
+        CAPTURE(id);
+        const char* wanted = id;
+        const auto it = std::find_if(actions.begin(), actions.end(),
+                                     [wanted](const auto& a) { return a.id == wanted; });
+        REQUIRE(it != actions.end());
+        CHECK(it->extruder == head);
+    }
+}
+
+TEST_CASE("Per-extruder device actions materialise from the status payload alone (#1200)",
+          "[ams][afc][toolchanger][status][1200]") {
+    nlohmann::json hubless = single_extruder_status();
+    hubless["hubs"] = nlohmann::json::array();
+    struct Row {
+        const char* name;
+        nlohmann::json frame;
+        std::vector<const char*> offered;
+        std::vector<const char*> absent;
+    };
+    const Row rows[] = {
+        {"two heads",
+         toolchanger_status(),
+         {"bowden_T0", "bowden_T1", "tool_stn_T0", "tool_stn_T1", "tool_stn_unload_T0",
+          "tool_stn_unload_T1", "led_extruder_T0", "led_extruder_T1"},
+         {"bowden_length", "tool_stn", "tool_stn_unload", "led_extruder"}},
+        {"one head", single_extruder_status(), {"bowden_length"}, {"bowden_T0", "led_extruder_T0"}},
+        // SET_BOWDEN_LENGTH is HUB= keyed: with no hub the slider cannot succeed.
+        {"no hub", hubless, {}, {"bowden_length"}},
+    };
+    for (const Row& row : rows) {
+        INFO(row.name);
+        AfcStatusDispatchHelper afc;
+        afc.feed_afc(row.frame);
+        for (const char* id : row.offered) {
+            CAPTURE(id);
+            CHECK(afc.has_action(id));
+        }
+        for (const char* id : row.absent) {
+            CAPTURE(id);
+            CHECK_FALSE(afc.has_action(id));
+        }
+    }
+}
+
+TEST_CASE("Per-extruder actions resolve names discovered from the status payload (#1200)",
+          "[ams][afc][toolchanger][status][1200]") {
+    // execute_device_action() indexes extruders_ to build the G-code. With the
+    // vector empty
+    // every one of these returns "Invalid extruder index" instead of sending.
+    AfcStatusDispatchHelper afc;
+    afc.feed_afc(toolchanger_status());
+
+    SECTION("led_extruder_T1 names the second extruder from the frame") {
+        REQUIRE(afc.execute_device_action("led_extruder_T1"));
+        CHECK(afc.sent("AFC_SET_EXTRUDER_LED EXTRUDER=extruder1 TURN_ON=1"));
+    }
+
+    SECTION("bowden_T1 resolves the hub from the same frame") {
+        // The hub states its length, as AFC_hub.py always does; until then nothing is sent.
+        afc.feed({{"AFC_hub Turtle_1", {{"state", false}, {"afc_bowden_length", 450.0}}}});
+        REQUIRE(afc.execute_device_action("bowden_T1", std::any(500.0f)));
+        CHECK(afc.sent("SET_BOWDEN_LENGTH HUB=Turtle_1 LENGTH=500"));
+    }
+
+    SECTION("an index past the discovered extruders is refused, not sent") {
+        CHECK_FALSE(afc.execute_device_action("led_extruder_T7"));
+        CHECK(afc.captured.empty());
+    }
+
+    SECTION("plain led_extruder drives the first extruder on a single-extruder frame") {
+        AfcStatusDispatchHelper single;
+        single.feed_afc(single_extruder_status());
+
+        REQUIRE(single.execute_device_action("led_extruder"));
+        CHECK(single.sent("AFC_SET_EXTRUDER_LED EXTRUDER=extruder TURN_ON=1"));
+        REQUIRE(single.execute_device_action("led_extruder"));
+        CHECK(single.sent("AFC_SET_EXTRUDER_LED EXTRUDER=extruder TURN_ON=0"));
+    }
+
+    SECTION("plain led_extruder addresses Klipper's default extruder when none is discovered") {
+        // A frame that published no extruder names must not brick the toggle:
+        // Klipper's first extruder is always named `extruder`.
+        AfcStatusDispatchHelper bare;
+        nlohmann::json frame = single_extruder_status();
+        frame["extruders"] = nlohmann::json::array();
+        bare.feed_afc(frame);
+
+        REQUIRE(bare.execute_device_action("led_extruder"));
+        CHECK(bare.sent("AFC_SET_EXTRUDER_LED EXTRUDER=extruder TURN_ON=1"));
+    }
+}
+
+TEST_CASE("AFC tool park: AFC_UNSELECT_TOOL, only on a Toolchanger unit with a tool mounted",
+          "[ams][afc][toolchanger][tool-park]") {
+    const nlohmann::json mounted = {{"toolchanger", {{"status", "ready"}, {"tool_number", 1}}}};
+    const nlohmann::json unmounted = {{"toolchanger", {{"status", "ready"}, {"tool_number", -1}}}};
+
+    SECTION("a Toolchanger unit supports parking and sends AFC's own command") {
+        AfcStatusDispatchHelper afc;
+        afc.feed(toolchanger_frame());
+        afc.feed(mounted);
+        REQUIRE(afc.get_system_info().mount_state == MountState::MOUNTED);
+        REQUIRE(afc.as<helix::IToolPark>() != nullptr);
+        REQUIRE(afc.as<helix::IToolPark>()->supports_tool_park());
+
+        REQUIRE(afc.as<helix::IToolPark>()->park_active_tool().success());
+        // Never raw UNSELECT_TOOL: AFC's state follows only its own command.
+        CHECK(afc.captured == std::vector<std::string>{"AFC_UNSELECT_TOOL"});
+    }
+
+    SECTION("nothing mounted answers not-loaded and sends nothing") {
+        AfcStatusDispatchHelper afc;
+        afc.feed(toolchanger_frame());
+        afc.feed(unmounted);
+        REQUIRE(afc.get_system_info().mount_state == MountState::NONE);
+        const AmsError err = afc.as<helix::IToolPark>()->park_active_tool();
+        CHECK_FALSE(err.success());
+        CHECK(err.result == AmsResult::WRONG_STATE);
+        CHECK(afc.captured.empty());
+    }
+
+    SECTION("a swap in progress answers busy, not not-loaded") {
+        AfcStatusDispatchHelper afc;
+        afc.feed(toolchanger_frame());
+        afc.feed({{"toolchanger", {{"status", "changing"}, {"tool_number", 1}}}});
+        REQUIRE(afc.get_system_info().mount_state == MountState::CHANGING);
+        const AmsError err = afc.as<helix::IToolPark>()->park_active_tool();
+        CHECK(err.result == AmsResult::BUSY);
+        CHECK(afc.captured.empty());
+    }
+
+    SECTION("a machine without a Toolchanger unit cannot park") {
+        for (const auto& frame :
+             {nlohmann::json{{"AFC", single_extruder_status()}},
+              nlohmann::json{{"AFC", multi_extruder_no_toolchanger_status()}}}) {
+            AfcStatusDispatchHelper afc;
+            afc.feed(frame);
+            afc.feed(mounted);
+            REQUIRE(afc.as<helix::IToolPark>() != nullptr);
+            CHECK_FALSE(afc.as<helix::IToolPark>()->supports_tool_park());
+            CHECK_FALSE(helix::usable_tool_park(&afc) != nullptr);
+            CHECK_FALSE(afc.as<helix::IToolPark>()->park_active_tool().success());
+            CHECK(afc.captured.empty());
+        }
+    }
+}

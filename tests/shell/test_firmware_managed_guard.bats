@@ -1,0 +1,128 @@
+#!/usr/bin/env bats
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# The installer refuses where PAXX's U1 firmware runs HelixScreen itself: the
+# lmd hook exists, extended2.cfg's `[components] gui` selects helixscreen and
+# the package is executable. With hook and package, an unreadable or
+# unparsable config is refused too. HELIX_IGNORE_FIRMWARE_MANAGED=1 forces past.
+
+load helpers
+
+WORKTREE_ROOT="$(cd "$BATS_TEST_DIRNAME/../.." && pwd)"
+
+setup() {
+    unset _HELIX_MAIN_SOURCED
+    . "$WORKTREE_ROOT/scripts/lib/installer/common.sh" 2>/dev/null || true
+    . "$WORKTREE_ROOT/scripts/lib/installer/host_profile.sh" 2>/dev/null || true
+    # main.sh installs the installer's ERR and EXIT handlers over bats's own,
+    # which would end the run on a failing assertion instead of reporting it.
+    local bats_traps
+    bats_traps=$(trap -p ERR EXIT)
+    . "$WORKTREE_ROOT/scripts/lib/installer/main.sh"
+    eval "$bats_traps"
+    export HELIX_FIRMWARE_MANAGED_MARKER="$BATS_TEST_TMPDIR/root"
+    mkdir -p "$HELIX_FIRMWARE_MANAGED_MARKER"
+    unset HELIX_IGNORE_FIRMWARE_MANAGED
+}
+
+# The hook binds its package only when gui selects helixscreen and the package
+# is there; gui defaults to snapmaker, and only /oem's config is read.
+@test "the guard passes wherever the firmware hook binds nothing" {
+    local hook gui package want
+    while IFS='|' read -r hook gui package; do
+        rm -rf "$HELIX_FIRMWARE_MANAGED_MARKER" && mkdir -p "$HELIX_FIRMWARE_MANAGED_MARKER"
+        [ -z "$hook" ] || paxx_hook
+        [ -z "$package" ] || paxx_package
+        case "$gui" in
+            lava:*)
+                mkdir -p "$HELIX_FIRMWARE_MANAGED_MARKER/home/lava/printer_data/config/extended"
+                printf '[components]\ngui: helixscreen\n' \
+                    > "$HELIX_FIRMWARE_MANAGED_MARKER/home/lava/printer_data/config/extended/extended2.cfg" ;;
+            ?*) paxx_gui "$gui" ;;
+        esac
+        run _refuse_if_firmware_managed
+        [ "$status" -eq 0 ] || fail "hook=$hook gui=$gui package=$package: refused: $output"
+    done <<'EOF'
+||
+hook|snapmaker|
+hook||
+hook|helixscreen|
+hook|snapmaker|package
+hook||package
+hook|lava:helixscreen|package
+EOF
+}
+
+paxx_hook() {
+    mkdir -p "$HELIX_FIRMWARE_MANAGED_MARKER/etc/hooks/lmd.d"
+    : > "$HELIX_FIRMWARE_MANAGED_MARKER/etc/hooks/lmd.d/30-helixscreen.sh"
+}
+
+paxx_package() {
+    local bin="$HELIX_FIRMWARE_MANAGED_MARKER/oem/apps/helixscreen/latest/bin"
+    mkdir -p "$bin"
+    : > "$bin/helix-screen"
+    chmod +x "$bin/helix-screen"
+}
+
+paxx_gui() {
+    local dir="$HELIX_FIRMWARE_MANAGED_MARKER/oem/printer_data/config/extended"
+    mkdir -p "$dir"
+    printf '[web]\nfrontend: fluidd\n\n[components]\nrfid: external\ngui: %s\n' "$1" > "$dir/extended2.cfg"
+}
+
+@test "PAXX runs its package (hook, gui: helixscreen, package): guard aborts, even unreadable config; the override passes" {
+    paxx_hook
+    paxx_gui helixscreen
+    paxx_package
+    run _refuse_if_firmware_managed
+    [ "$status" -ne 0 ]
+    contains "managed by your firmware" "$output"
+    contains "HELIX_IGNORE_FIRMWARE_MANAGED=1" "$output"
+    contains "$HELIX_FIRMWARE_MANAGED_MARKER/etc/hooks/lmd.d/30-helixscreen.sh" "$output"
+
+    HELIX_IGNORE_FIRMWARE_MANAGED=1 run _refuse_if_firmware_managed
+    [ "$status" -eq 0 ]
+
+    local cfg="$HELIX_FIRMWARE_MANAGED_MARKER/oem/printer_data/config/extended/extended2.cfg"
+    printf 'gui: snapmaker\n' > "$cfg"
+    run _refuse_if_firmware_managed
+    [ "$status" -ne 0 ]
+    contains "gui: unreadable" "$output"
+
+    [ "$(id -u)" -ne 0 ] || return 0 # root reads a mode-000 file
+    paxx_gui snapmaker
+    chmod 000 "$cfg"
+    run _refuse_if_firmware_managed
+    [ "$status" -ne 0 ]
+}
+
+# The installer's awk reader and the plugin's configparser reader
+# (moonraker-plugin/helix_signal_migration.py#paxx_selected_gui) give the same
+# answer for every fixture: the value, "snapmaker" when gui is absent, or
+# UNREADABLE when the file does not parse.
+@test "the awk gui reader matches configparser" {
+    local dir="$BATS_TEST_TMPDIR/fixtures"
+    mkdir -p "$dir"
+    printf '[components]\nrfid: external\n  gui: helixscreen\n' > "$dir/indented-key-after-key"
+    printf '[components]\ngui: snapmaker\n[web]\nx: 1\n[components]\ngui: helixscreen\n' > "$dir/duplicate-section"
+    printf '[components]\ngui: helixscreen\ngui: snapmaker\n' > "$dir/duplicate-key"
+    printf '[components] # the UIs\n# gui: helixscreen\n; also a comment\ngui: snapmaker\n' > "$dir/comments"
+    printf '[components]\r\ngui: helixscreen\r\n' > "$dir/crlf"
+    printf 'gui: helixscreen\n[components]\n' > "$dir/no-section-header"
+    printf '[components]\ngui: helixscreen\n  extra\n' > "$dir/continued-value"
+    printf '[components]\ngui: a\n\n  b\n' > "$dir/blank-then-continued"
+    printf '[components]\nGUI = helixscreen\n' > "$dir/upper-key-equals"
+    printf '[DEFAULT]\ngui: helixscreen\n[components]\nrfid: x\n' > "$dir/default-section"
+    printf '[components]\nnot an option\ngui: helixscreen\n' > "$dir/no-delimiter"
+    printf '[components]\ngui: a\n  [web]\n' > "$dir/indented-header"
+    printf '[web]\nfrontend: fluidd\n' > "$dir/no-components"
+    local f awk_out py_out
+    for f in "$dir"/*; do
+        run _paxx_selected_gui "$f"
+        awk_out=$output
+        case "$status" in 1) awk_out=snapmaker ;; 2) awk_out=UNREADABLE ;; esac
+        py_out=$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import helix_signal_migration as m; v = m.paxx_selected_gui(sys.argv[2]); sys.stdout.write("UNREADABLE" if v is None else v)' "$WORKTREE_ROOT/moonraker-plugin" "$f")
+        [ "$awk_out" = "$py_out" ] || { echo "$(basename "$f"): awk [$awk_out] configparser [$py_out]"; return 1; }
+    done
+}

@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include "macro_fan_analyzer.h"
+
+#include "json_utils.h"
+
+#include <spdlog/spdlog.h>
+
+#include <cctype>
+
+#include "hv/json.hpp"
+
+namespace helix {
+
+MacroFanAnalysis MacroFanAnalyzer::analyze(const nlohmann::json& config_settings) const {
+    MacroFanAnalysis result;
+
+    if (const auto* m106 = json_util::find_member(config_settings, "gcode_macro m106")) {
+        if (const auto gcode = json_util::read_field<std::string>(*m106, "gcode")) {
+            extract_set_pin_fans(*gcode, result);
+        }
+    }
+
+    if (const auto* m107 = json_util::find_member(config_settings, "gcode_macro m107")) {
+        if (const auto gcode = json_util::read_field<std::string>(*m107, "gcode")) {
+            extract_set_pin_fans(*gcode, result);
+        }
+    }
+
+    // Parse M141 macro for chamber circulation fan hints
+    if (const auto* m141 = json_util::find_member(config_settings, "gcode_macro m141")) {
+        if (const auto gcode = json_util::read_field<std::string>(*m141, "gcode")) {
+            extract_m141_roles(*gcode, result);
+        }
+    }
+
+    if (!result.fan_indices.empty()) {
+        spdlog::info("[MacroFanAnalyzer] Detected {} output_pin fans from macros",
+                     result.fan_indices.size());
+        for (const auto& [name, index] : result.fan_indices) {
+            spdlog::debug("[MacroFanAnalyzer]   {} -> M106 P{}", name, index);
+        }
+    }
+    if (!result.role_hints.empty()) {
+        for (const auto& [name, role] : result.role_hints) {
+            spdlog::debug("[MacroFanAnalyzer]   {} -> role hint: {}", name, role);
+        }
+    }
+
+    return result;
+}
+
+/// Find all "SET_PIN PIN=fanN" patterns in gcode text using simple string search.
+/// Avoids std::regex which causes stack overflow on MIPS embedded targets.
+void MacroFanAnalyzer::extract_set_pin_fans(const std::string& gcode,
+                                            MacroFanAnalysis& result) const {
+    const std::string needle = "SET_PIN PIN=fan";
+    size_t pos = 0;
+    while ((pos = gcode.find(needle, pos)) != std::string::npos) {
+        size_t digit_start = pos + needle.size();
+        if (digit_start >= gcode.size() ||
+            !std::isdigit(static_cast<unsigned char>(gcode[digit_start]))) {
+            pos = digit_start;
+            continue;
+        }
+        size_t digit_end = digit_start;
+        while (digit_end < gcode.size() &&
+               std::isdigit(static_cast<unsigned char>(gcode[digit_end]))) {
+            digit_end++;
+        }
+        int index = std::stoi(gcode.substr(digit_start, digit_end - digit_start));
+        std::string obj_name = "output_pin fan" + std::to_string(index);
+        result.fan_indices[obj_name] = index;
+        pos = digit_end;
+    }
+}
+
+void MacroFanAnalyzer::extract_m141_roles(const std::string& gcode,
+                                          MacroFanAnalysis& result) const {
+    // M141 is the chamber temperature command. Any SET_PIN PIN=fanN in M141
+    // indicates that fanN is used for chamber circulation/ventilation.
+    const std::string needle = "SET_PIN PIN=fan";
+    size_t pos = 0;
+    while ((pos = gcode.find(needle, pos)) != std::string::npos) {
+        size_t digit_start = pos + needle.size();
+        if (digit_start >= gcode.size() ||
+            !std::isdigit(static_cast<unsigned char>(gcode[digit_start]))) {
+            pos = digit_start;
+            continue;
+        }
+        size_t digit_end = digit_start;
+        while (digit_end < gcode.size() &&
+               std::isdigit(static_cast<unsigned char>(gcode[digit_end]))) {
+            digit_end++;
+        }
+        int index = std::stoi(gcode.substr(digit_start, digit_end - digit_start));
+        std::string obj_name = "output_pin fan" + std::to_string(index);
+        result.role_hints[obj_name] = "Chamber Exhaust";
+        pos = digit_end;
+    }
+}
+
+} // namespace helix

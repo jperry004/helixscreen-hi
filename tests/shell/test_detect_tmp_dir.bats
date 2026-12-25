@@ -1,0 +1,158 @@
+#!/usr/bin/env bats
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Tests for detect_tmp_dir() in scripts/lib/installer/platform.sh
+# Ensures the installer picks a temp directory with enough free space.
+
+WORKTREE_ROOT="$(cd "$BATS_TEST_DIRNAME/../.." && pwd)"
+
+setup() {
+    load helpers
+
+    # Reset source guards and globals
+    unset _HELIX_PLATFORM_SOURCED _HELIX_COMMON_SOURCED _HELIX_HOST_PROFILE_SOURCED
+    export SUDO=""
+    export TMP_DIR=""
+
+    # common.sh owns validate_tmp_dir, which detect_tmp_dir calls on a user
+    # override; the bundled installer always carries both modules.
+    . "$WORKTREE_ROOT/scripts/lib/installer/common.sh"
+    . "$WORKTREE_ROOT/scripts/lib/installer/host_profile.sh"
+    . "$WORKTREE_ROOT/scripts/lib/installer/platform.sh"
+
+    # Override log stubs to capture output (after common.sh, which defines the
+    # real ones).
+    log_info()    { echo "INFO: $*"; }
+    log_warn()    { echo "WARN: $*"; }
+    log_error()   { echo "ERROR: $*"; }
+    log_success() { echo "OK: $*"; }
+    export -f log_info log_warn log_error log_success
+}
+
+# The app passes its already-validated staging dir as TMP_DIR: no probing.
+@test "detect_tmp_dir: honors preset TMP_DIR without probing (no df call)" {
+    # Marker file that df writes to if it is ever invoked. Its absence proves
+    # detect_tmp_dir returned early on the user/app override.
+    local marker="$BATS_TEST_TMPDIR/df_was_called"
+    mock_command_script "df" "
+touch \"$marker\"
+echo 'Filesystem  1K-blocks  Used Available Use% Mounted on'
+echo '/dev/sda1   1048576  0  512000  0% /'
+"
+
+    export TMP_DIR="/home/pi/helixscreen/.helix-update-staging"
+    detect_tmp_dir
+
+    # Value preserved exactly — the app's validated dir wins unchanged.
+    [ "$TMP_DIR" = "/home/pi/helixscreen/.helix-update-staging" ]
+    # And detect_tmp_dir short-circuited before any candidate probing.
+    [ ! -f "$marker" ]
+}
+
+# The sibling of INSTALL_DIR, never a dir inside it (--update moves INSTALL_DIR
+# away); a platform's preferred root wins when its parent exists, and a bare
+# mountpoint is never taken verbatim since the scratch dir is rm -rf'd.
+@test "detect_tmp_dir: preferred root, else a sibling of INSTALL_DIR" {
+    local t="$BATS_TEST_TMPDIR" preferred want
+    export INSTALL_DIR="$t/overlay/helixscreen"
+    mkdir -p "$INSTALL_DIR" "$t/udisk" "$t/bare"
+    while IFS='|' read -r preferred want; do
+        export TMP_DIR="" TMP_DIR_PREFERRED="${preferred:+$t/$preferred}"
+        detect_tmp_dir
+        [ "$TMP_DIR" != "$TMP_DIR_PREFERRED" ] || [ "$want" != - ] || fail "took the bare dir $preferred"
+        [ "$want" = - ] || [ "$TMP_DIR" = "$t/$want" ] || fail "preferred='$preferred': $TMP_DIR"
+        [[ "$TMP_DIR" != "$INSTALL_DIR"* ]] || fail "staging inside INSTALL_DIR: $TMP_DIR"
+    done <<'EOF'
+|overlay/.helixscreen-install
+udisk/helixscreen-install|udisk/helixscreen-install
+no/such/mount/helixscreen-install|overlay/.helixscreen-install
+bare|-
+EOF
+}
+
+@test "k2 declares /mnt/UDISK as its staging root" {
+    # /opt and /usr/data are the 240MB overlay on this box; /mnt/UDISK is the
+    # 27.5GB user partition.
+    run platform_branch k2 "$WORKTREE_ROOT/scripts/lib/installer/platform.sh"
+    [ "$status" -eq 0 ]
+    echo "$output" | grep -q 'TMP_DIR_PREFERRED=.*/mnt/UDISK'
+}
+
+@test "detect_tmp_dir: BusyBox df wrapping a long device name still parses" {
+    mkdir -p "$BATS_TEST_TMPDIR/data"
+    mock_command_script "df" "
+case \"\$1\" in
+  -kP|-P)
+    echo 'Filesystem 1024-blocks Used Available Capacity Mounted on'
+    echo '/dev/disk/by-partlabel/userdata 1048576 0 512000 44% /data'
+    ;;
+  *)
+    echo 'Filesystem 1K-blocks Used Available Use% Mounted on'
+    echo '/dev/disk/by-partlabel/userdata'
+    echo '  1048576 0 512000 44% /data'
+    ;;
+esac
+"
+    export TMP_DIR=""
+    export TMP_DIR_PREFERRED="$BATS_TEST_TMPDIR/data/helixscreen-install"
+    run detect_tmp_dir
+    [[ "$output" != *"bad number"* ]] || fail "$output"
+    [[ "$output" == *"(500MB free)"* ]] || fail "$output"
+}
+
+# A scratch dir someone else made first could have the verifier or the archive swapped after
+# its hash is checked, so detect_tmp_dir stages only in one it creates or one this user owns
+# and nobody else can write.
+@test "detect_tmp_dir: never stages in a pre-made scratch dir others can write, or a symlink" {
+    local parent fake_install
+    parent="$(mktemp -d "$BATS_TEST_TMPDIR/parent.XXXXXX")"
+    fake_install="$parent/helixscreen"
+    mkdir -p "$fake_install"
+    export INSTALL_DIR="$fake_install"
+
+    mkdir "$parent/.helixscreen-install"
+    chmod 777 "$parent/.helixscreen-install"
+    export TMP_DIR=""
+    detect_tmp_dir
+    [ "$TMP_DIR" != "$parent/.helixscreen-install" ]
+
+    chmod 770 "$parent/.helixscreen-install"
+    export TMP_DIR=""
+    detect_tmp_dir
+    [ "$TMP_DIR" != "$parent/.helixscreen-install" ]
+
+    rmdir "$parent/.helixscreen-install"
+    ln -s "$BATS_TEST_TMPDIR" "$parent/.helixscreen-install"
+    export TMP_DIR=""
+    detect_tmp_dir
+    [ "$TMP_DIR" != "$parent/.helixscreen-install" ]
+
+    rm "$parent/.helixscreen-install"
+    mkdir "$parent/.helixscreen-install"
+    chmod 755 "$parent/.helixscreen-install"
+    export TMP_DIR=""
+    detect_tmp_dir
+    [ "$TMP_DIR" = "$parent/.helixscreen-install" ]
+
+    # A user TMP_DIR others can write is refused outright.
+    chmod 777 "$parent/.helixscreen-install"
+    export TMP_DIR="$parent/.helixscreen-install"
+    run detect_tmp_dir
+    [ "$status" -ne 0 ]
+    contains "only this user owns and can write" "$output"
+}
+
+@test "detect_tmp_dir: in /tmp or /var/tmp it takes a fresh private name, never the fixed one" {
+    mock_command_script "df" '
+echo "Filesystem  1K-blocks  Used Available Use% Mounted on"
+echo "tmpfs       10240     0  10240       0% /tmp"
+'
+    export TMP_DIR="" TMPDIR="$BATS_TEST_TMPDIR"
+    detect_tmp_dir
+    case "$TMP_DIR" in
+        "$BATS_TEST_TMPDIR"/helixscreen-install.??????) ;;
+        *) fail "TMP_DIR=$TMP_DIR is not a fresh mktemp name under TMPDIR" ;;
+    esac
+    [ -d "$TMP_DIR" ]
+    [ "$(ls -ld "$TMP_DIR" | cut -c1-10)" = drwx------ ]
+}

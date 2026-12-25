@@ -1,0 +1,300 @@
+// Copyright (C) 2025-2026 356C LLC
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// The 3D renderer's fallbacks to 2D (#966): constrained GPU drivers can fault inside a draw
+// call, and a unit test has no GL context, so these drive the pure predicates behind it.
+
+#include "gcode_draw_batch.h"
+#include "gcode_gl_fallback.h"
+
+#include <algorithm>
+#include <lvgl.h>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "../catch_amalgamated.hpp"
+
+using helix::gcode::gl_draw_error_is_fatal;
+using helix::gcode::gl_renderer_is_panfrost;
+using helix::gcode::kGlErrInvalidOperation;
+using helix::gcode::kGlErrOutOfMemory;
+
+TEST_CASE("gl_draw_error_is_fatal falls back only on errors that leave the driver unsafe",
+          "[gcode][gl_fallback]") {
+    // GL_OUT_OF_MEMORY is the primary CB1/Mali fault signature, and
+    // GL_INVALID_OPERATION means a driver-rejected command stream: drawing on is
+    // unsafe. The literal GL ES values guard the header-only constants.
+    REQUIRE(kGlErrOutOfMemory == 0x0505u);
+    REQUIRE(kGlErrInvalidOperation == 0x0502u);
+    REQUIRE(gl_draw_error_is_fatal(0x0505));
+    REQUIRE(gl_draw_error_is_fatal(0x0502));
+
+    // A healthy frame (GL_NO_ERROR) keeps 3D, or the viewer thrashes to 2D every
+    // frame; INVALID_ENUM, INVALID_VALUE and INVALID_FRAMEBUFFER_OPERATION leave the
+    // driver defined and the next frame recovers.
+    for (unsigned int err : {0x0000u, 0x0500u, 0x0501u, 0x0506u}) {
+        CAPTURE(err);
+        REQUIRE_FALSE(gl_draw_error_is_fatal(err));
+    }
+}
+
+// Layer 1: proactive GL_RENDERER denylist (issues #966 / #1084 / #1085)
+//
+// The reactive glGetError() guard above cannot catch an in-driver SIGSEGV:
+// control never returns from glDrawArrays, so glGetError() never runs. The
+// denylist gates the GPU path BEFORE the first draw, keying off the
+// GL_RENDERER string that Panfrost/Mali drivers report. These tests FAIL if
+// the predicate is weakened or removed.
+
+TEST_CASE("GL_RENDERER names: which drivers crash in draw, which rasterize in software",
+          "[gcode][gl_fallback][egl]") {
+    // Two questions, kept apart: panfrost faults inside glDrawArrays but presents through
+    // EGL fine; llvmpipe draws safely but must never be chosen for presentation. A bare
+    // Mali is a vendor blob, not panfrost. A missing string is a failed probe, not software.
+    struct Row {
+        const char* renderer;
+        bool panfrost, software;
+    };
+    const Row rows[] = {
+        {"Mali-G52 (Panfrost)", true, false},
+        {"Mali-G31 (Panfrost)", true, false},
+        {"PANFROST", true, false},
+        {"panfrost", true, false},
+        {"Mali-G52", false, false},
+        {"llvmpipe (LLVM 15.0.6, 128 bits)", false, true},
+        {"LLVMpipe", false, true},
+        {"softpipe", false, true},
+        {"swrast", false, true},
+        {"kms_swrast", false, true},
+        {"KMS_SWRAST", false, true},
+        {"Mesa Intel(R) UHD Graphics (ADL GT2)", false, false},
+        {"Apple M1", false, false},
+        {"V3D 7.1.7", false, false},
+        {"VC4 V3D 2.1", false, false},
+        {"AMD Radeon Graphics (radeonsi)", false, false},
+        {"", false, false},
+        {nullptr, false, false},
+    };
+    for (const auto& r : rows) {
+        INFO((r.renderer ? r.renderer : "(null)"));
+        CHECK(gl_renderer_is_panfrost(r.renderer) == r.panfrost);
+        CHECK(helix::gcode::gl_renderer_is_software(r.renderer) == r.software);
+    }
+}
+
+TEST_CASE("Only panfrost before Mesa 25.0 with unbounded draws is refused",
+          "[gcode][gl_fallback]") {
+    using helix::gcode::gl_renderer_is_refused;
+
+    struct Row {
+        const char* gl_version;
+        bool faults; // panfrost crashes on a failed allocation with this GL_VERSION
+    };
+    const Row rows[] = {
+        {"OpenGL ES 3.1 Mesa 22.3.6", true},
+        {"OpenGL ES 3.1 Mesa 24.1.7", true},
+        {"OpenGL ES 3.1 Mesa 24.2.0", true},
+        {"OpenGL ES 3.1 Mesa 24.3.4", true},
+        {"OpenGL ES 3.1 Mesa 25.0.0", false},
+        {"OpenGL ES 3.1 Mesa 25.0.7", false},
+        {"OpenGL ES 3.1", true}, // names no Mesa release
+        {nullptr, true},
+    };
+    // Every renderer x GL_VERSION x chunking cell is collected and compared once, so a
+    // wrong cell names itself.
+    std::vector<std::string> wrong;
+    for (const char* renderer : {"Mali-G31 (Panfrost)", "V3D 4.2"}) {
+        const bool panfrost = renderer[0] == 'M';
+        for (const Row& row : rows) {
+            for (bool bounded : {true, false}) {
+                const bool expect = panfrost && row.faults && !bounded;
+                if (gl_renderer_is_refused(renderer, row.gl_version, bounded, nullptr) != expect) {
+                    wrong.push_back(std::string(renderer) + " | " +
+                                    (row.gl_version ? row.gl_version : "(null)") + " | " +
+                                    (bounded ? "chunked" : "unbounded"));
+                }
+            }
+        }
+    }
+    REQUIRE(wrong.empty());
+}
+
+TEST_CASE("HELIX_GPU_DENYLIST and HELIX_GPU_DRAW_CHUNKS take exactly \"off\"",
+          "[gcode][gl_fallback]") {
+    using helix::gcode::gl_renderer_is_refused;
+    using helix::gcode::gpu_denylist_disabled;
+    using helix::gcode::gpu_draw_chunks_disabled;
+    constexpr const char* kPanfrost = "Mali-G31 (Panfrost)";
+    constexpr const char* kBookworm = "OpenGL ES 3.1 Mesa 22.3.6";
+
+    REQUIRE(gl_renderer_is_refused(kPanfrost, kBookworm, false, nullptr));
+    REQUIRE_FALSE(gl_renderer_is_refused(kPanfrost, kBookworm, false, "off"));
+    REQUIRE(gpu_draw_chunks_disabled("off"));
+    REQUIRE_FALSE(gpu_draw_chunks_disabled(nullptr));
+    for (const char* near : {"", "OFF", "0", "false", "off ", "of"}) {
+        CAPTURE(near);
+        CHECK_FALSE(gpu_denylist_disabled(near));
+        CHECK_FALSE(gpu_draw_chunks_disabled(near));
+        CHECK(gl_renderer_is_refused(kPanfrost, kBookworm, false, near));
+    }
+}
+
+TEST_CASE("parse_mesa_version reads major.minor from GL_VERSION", "[gcode][gl_fallback]") {
+    using helix::gcode::MesaVersion;
+    using helix::gcode::parse_mesa_version;
+
+    REQUIRE(parse_mesa_version("OpenGL ES 3.1 Mesa 22.3.6") == MesaVersion{22, 3});
+    REQUIRE(parse_mesa_version("OpenGL ES 3.2 Mesa 24.2.0-devel (git-1a2b3c4d)") ==
+            MesaVersion{24, 2});
+    REQUIRE(parse_mesa_version("OpenGL ES 3.1 Mesa 25.0") == MesaVersion{25, 0});
+    REQUIRE(parse_mesa_version("OpenGL ES 3.2 Mesa 26.1.6-1pop0~1787580452~24.04~a5619ea") ==
+            MesaVersion{26, 1});
+
+    for (const char* bad : {static_cast<const char*>(nullptr), "", "OpenGL ES 3.2 NVIDIA 550.54",
+                            "OpenGL ES 3.1 Mesa ", "OpenGL ES 3.1 Mesa 22",
+                            "OpenGL ES 3.1 Mesa 22.", "Mesa x.y", "Mesa 1234567.1"}) {
+        CAPTURE(bad ? bad : "(null)");
+        REQUIRE_FALSE(parse_mesa_version(bad).has_value());
+    }
+}
+
+// Bounded draws: Mesa panfrost allocates each draw's varyings as one buffer
+// sized by its vertex count and holds them until the batch is submitted, so
+// draws are split at kMaxDrawVertices and flushed every kFlushEveryVertices.
+
+TEST_CASE("BoundedDrawBatch splits a range into chunks and flushes only between ranges",
+          "[gcode][gl_fallback]") {
+    using helix::gcode::BoundedDrawBatch;
+    using helix::gcode::DrawChunk;
+
+    std::vector<DrawChunk> calls; // count 0 marks a flush
+    auto draw = [&](size_t f, size_t n) { calls.push_back({f, n}); };
+    auto flush = [&] { calls.push_back({0, 0}); };
+    BoundedDrawBatch batch(30, 60);
+
+    SECTION("flushes before a range that would take the batch past the threshold") {
+        batch.draw(0, 45, draw, flush);   // 30, 15: batch 45
+        batch.draw(100, 45, draw, flush); // 45 + 45 > 60: flush first, then 30, 15
+        REQUIRE(calls == std::vector<DrawChunk>{{0, 30}, {30, 15}, {0, 0}, {100, 30}, {130, 15}});
+        REQUIRE(batch.flushes() == 1);
+    }
+    SECTION("a range larger than the threshold is split but never flushed inside") {
+        batch.draw(0, 15, draw, flush);  // batch 15
+        batch.draw(50, 95, draw, flush); // flush first, then 30, 30, 30, 5 with no flush
+        REQUIRE(calls ==
+                std::vector<DrawChunk>{{0, 15}, {0, 0}, {50, 30}, {80, 30}, {110, 30}, {140, 5}});
+        REQUIRE(batch.flushes() == 1);
+    }
+    SECTION("a batch that reaches the threshold exactly is not flushed early") {
+        batch.draw(0, 60, draw, flush);
+        REQUIRE(batch.flushes() == 0);
+        batch.draw(0, 3, draw, flush);
+        REQUIRE(batch.flushes() == 1);
+    }
+    SECTION("reset starts a new batch") {
+        batch.draw(0, 45, draw, flush);
+        batch.reset();
+        batch.draw(0, 45, draw, flush);
+        REQUIRE(batch.flushes() == 0);
+    }
+    SECTION("disabled, each range is one call and nothing flushes") {
+        batch.set_enabled(false);
+        batch.draw(6, 1000, draw, flush);
+        REQUIRE(calls == std::vector<DrawChunk>{{6, 1000}});
+    }
+}
+
+TEST_CASE("GPU triangle cap: driver, measured rate and pin", "[gcode][gl_fallback]") {
+    using helix::gcode::build_triangle_cap;
+    using helix::gcode::gpu_triangle_budget;
+    using helix::gcode::kVc4TriangleBudget;
+    using helix::gcode::pinned_triangle_cap;
+    REQUIRE(kVc4TriangleBudget == 1'000'000);
+
+    // The kernel driver behind the DRM render node, read before any GL context exists.
+    // Only vc4 wedges the GPU on a slow frame; 0 means no cap.
+    const std::pair<const char*, size_t> drivers[] = {
+        {"vc4-drm", kVc4TriangleBudget},
+        {"VC4-DRM", kVc4TriangleBudget},
+        {"vc4", kVc4TriangleBudget},
+        {"v3d", 0},
+        {"panfrost", 0},
+        {"", 0},
+        {nullptr, 0},
+    };
+    for (const auto& [driver, cap] : drivers) {
+        INFO((driver ? driver : "(null)"));
+        CHECK(gpu_triangle_budget(driver) == cap);
+    }
+
+    // A measured rate caps any driver (llvmpipe sits behind a v3d node); unmeasured, the
+    // driver rule decides.
+    CHECK(build_triangle_cap(1500.0f, "v3d") == 375'000);
+    CHECK(build_triangle_cap(4000.0f, "vc4-drm") == kVc4TriangleBudget);
+    CHECK(build_triangle_cap(0.0f, "vc4-drm") == kVc4TriangleBudget);
+    CHECK(build_triangle_cap(0.0f, "v3d") == 0);
+
+    // A pin only lowers the derived cap; anything but a whole number above 0 is ignored.
+    struct Pin {
+        size_t derived;
+        const char* pin;
+        size_t cap;
+    };
+    const Pin pins[] = {
+        {kVc4TriangleBudget, "324000", 324'000},
+        {kVc4TriangleBudget, "9000000", kVc4TriangleBudget},
+        {kVc4TriangleBudget, "0", kVc4TriangleBudget},
+        {0, "100000", 100'000},
+        {kVc4TriangleBudget, "1e5", kVc4TriangleBudget},
+        {kVc4TriangleBudget, "", kVc4TriangleBudget},
+        {kVc4TriangleBudget, nullptr, kVc4TriangleBudget},
+    };
+    for (const auto& p : pins) {
+        INFO((p.pin ? p.pin : "(null)"));
+        CHECK(pinned_triangle_cap(p.derived, p.pin) == p.cap);
+    }
+}
+
+// Init-failure fallback: "no GL at all" must reach the viewer (issue #1555)
+//
+// The denylist and fatal-draw-error layers above only fire once a GL context
+// exists. When the context itself cannot be created — a --test run under
+// SDL_VIDEODRIVER=dummy has no GL, and headless/embedded boards can lack EGL
+// devices — render() returns "GPU not available" every frame without drawing
+// and without any signal the viewer can poll. The viewer's only fallback
+// trigger is render_failed(), so an init failure must surface there too, or
+// the pane stays blank for a whole print with the 2D CPU renderer idle.
+//
+// The test binary forces SDL's dummy video driver process-wide (static
+// initializer in tests/helix_test_fixture.cpp), and SDL2 self-initializes
+// video inside SDL_CreateWindow — so on a desktop with working GL the window
+// would otherwise succeed and this test would spuriously fail. The dummy
+// driver has no OpenGL, which is the same wall a --test run of the app hits.
+// Escape hatch: SDL_VIDEODRIVER already set to something else wins (the
+// fixture forces with overwrite=0), so a developer who exports x11 on a GL
+// box gets a red here that is environmental, not a code bug.
+
+#ifdef ENABLE_GLES_3D
+#include "gcode_camera.h"
+#include "gcode_gles_renderer.h"
+#include "gcode_parser.h"
+
+#include <SDL.h>
+
+TEST_CASE("GLES init failure surfaces through render_failed", "[gcode][gl_fallback][1555]") {
+    const Uint32 video_before = SDL_WasInit(SDL_INIT_VIDEO);
+    helix::gcode::GCodeGLESRenderer renderer;
+    const auto empty_gcode = std::make_shared<const helix::gcode::ParsedGCodeFile>();
+    const helix::gcode::GCodeCamera camera;
+
+    // render() attempts GL init first and returns before touching the layer
+    // or geometry when init fails, so null layer/coords are safe here.
+    renderer.render(nullptr, empty_gcode, camera, nullptr);
+
+    REQUIRE(renderer.render_failed());
+    // A failed init leaves SDL video as it found it, or later tests get an OS clipboard.
+    CHECK(SDL_WasInit(SDL_INIT_VIDEO) == video_before);
+}
+
+#endif // ENABLE_GLES_3D

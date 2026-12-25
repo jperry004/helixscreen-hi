@@ -1,0 +1,115 @@
+# CHANGELOG draft - 1.2
+
+Working draft of the release notes for 1.2. Lives here rather than in
+`CHANGELOG.md` so the release tooling owns that file uncontested; at release,
+this becomes the `## [1.2.0]` entry more or less verbatim. The heading has to be
+the exact string in `VERSION.txt` at that point, because
+`make release-gate` refuses a version with no section and the release workflow
+looks the section up by it for the update notes and the Discord post. The Play
+Store text for 1.2.0 is separate: `android/whatsnew/<version>.txt`, written in
+the release commit.
+
+Each 1.2.0 prerelease tag from the trunk gets its own short `CHANGELOG.md` entry for
+what that build changed. This file is the cumulative story of the release, not a
+running log of the prereleases.
+
+**Scope:** everything on `main` that is not on `release/1.1`. A fix ported to a 1.1.x
+release belongs to that release and stays out of this file.
+
+**Keeping it current:** the trunk moves. Seeded from the 1.1 draft's entries added since the
+1.1 cut (`3a389b8cc2`, `v1.1.0-rc.3`). To see what has landed since:
+
+```bash
+git log --no-merges --oneline 3a389b8cc2..main --not origin/release/1.1
+```
+
+---
+
+## [1.2.0] - UNRELEASED
+
+HelixScreen 1.2 is a large release: a home screen you lay out yourself, deeper filament systems with a spool registry that works without Spoolman, rebuilt calibration with pressure advance per lane, updates that look after themselves, and a faster screen on the K2 and other small boards. Over 1.1, 1.2 brings:
+
+- **A home screen you lay out yourself** - Glance, Balanced and Pro layouts, widgets placed more than once, full-page widgets, a Print Status tile with a live render, clock faces, and layouts for 1024x600, 1280x720 and 480x272 screens.
+- **A Printers dashboard** - every printer you use on one screen, with a state on each tile.
+- **Printer pictures that show what is happening** - drawn toolheads that look like yours, live spool colors, a glow where the heat is, and the lane tray on Print Status.
+- **Filament systems, drawn and deeper** - drawn units, path sensors you can trust, a Tool Map editor, statistics, guided load and cold pull, and much more for AFC, Happy Hare, the K2 CFS, ACE, IFS, INDX and the Elegoo CANVAS.
+- **A new lane editor and spools without Spoolman** - one screen that saves each change at once, brands and products side by side, and a spool registry on printers running LaneTag.
+- **Pressure advance per lane** - a tuned K saved on the lane wins over the spool's, the material's and the printer's, and Gauge PA measures K on printers with a nozzle force sensor.
+- **Calibration rebuilt** - routines on their own screen, pressure advance towers, the First-Layer Coach, rotation distance, and results that wait for your decision. Pressure advance, input shaper and nozzle size apply without a restart where the firmware allows.
+- **Filament dryers** - redesigned dryer screens, standalone dryers, the Flashforge VDS, and custom bed drying.
+- **Updates that look after themselves** - overnight installs with automatic rollback, recovery from a power loss mid-install, and a fallback to GitHub.
+- **Updates you can trust** - every release is signed three independent ways, including two signature schemes built to resist attacks from quantum computers, and the screen, the installer and the K-Touch refuse an update unless all three check out.
+- **Web Setup** - change settings and manage files from a browser.
+- **Network** - static IP addresses for Wi-Fi and Ethernet, and failed Wi-Fi joins that retry and say why.
+- **Faster on small boards** - screens open faster, covered screens stop drawing, and images are decoded once.
+- **New printers and firmware** - the Elegoo Centauri Carbon 2, WonderMaker ZR Ultra and ZR Ultra S, QIDI Plus 5, Creator 5 Reforge and the community K2 image.
+- **Android and iPhone** - Android TV, kiosk mode, printer power from Android, and the iPhone and iPad app through TestFlight.
+- **Five new languages** - Polish, Turkish, Dutch, Korean and English (UK). **New themes** - Petrol and Bamboo.
+- **K-Touch** - Wi-Fi setup from your phone, a boot splash, and a recovery program that installs updates and brings the screen back when one fails.
+- **Light and safety** - hold-to-fire E-Stop on the lock screen, Z jogs that never go below Z 0, a light that follows the screen's sleep or stays on after a failed print, and a Service Mode for working inside the printer.
+
+**Upgrading a K-Touch from 1.1?** The first install of 1.2 has to be done over USB, because 1.2 lays out the panel's memory differently. Use the browser flasher, the easy installer or the `@flash_args` command in [Moving from 1.1 to 1.2](https://github.com/prestonbrown/helixscreen/blob/main/docs/user/guide/install-esp32.md#moving-from-11-to-12). The recovery program installs every update after that.
+
+**Using the power-loss mesh include?** Builds before 1.2.0-beta.2 could place it after Klipper's SAVE_CONFIG block, where Klipper ignores every saved value. Open **Settings > Printing** and press **Add**: it moves the include, backs printer.cfg up first, and asks you to restart Klipper.
+
+### Added
+
+**Filament and spools**
+
+- **Clear a slot and archive its spool** - Clear Lane offers to archive the slot's Spoolman spool when it ran out or has under 20 g left.
+- **Add a slot's spool to Spoolman in one tap** - Spoolman then tracks its weight.
+- **Spool tags with LaneTag** (#1861) - scan a tagged spool and pick its lane on the screen.
+- **Remaining filament reads the same everywhere** - grams and a percent, such as "850 g · 85%".
+- **Filament always has a material you chose** - an undescribed slot shows "Not set", not an assumed PLA.
+- **Happy Hare FlowGuard** - a switch, the reason a clog trip fired, and the buffer's state in plain words.
+- **ACE PRO units** - each unit shows its own slots, dryer and readings.
+- **CFS slot edits reach Creality Print** (#2048), and the CFS step bar follows what the box is doing.
+- **Spool tags ask before they move** - a pick that would replace a tag's pairing asks "Move this tag?" first, on AFC, CFS and Lane Status.
+
+**Tool changers**
+
+- **Print Status shows every toolhead's temperature** (#1818) - and which parked head is preheating.
+- **Heads across the top of the Filament panel** - each with its target temperature or "Empty", and the same on Home's Tool Switcher.
+- **Snapmaker U1: set each toolhead's nozzle** - size and flow type per head, without the printer's own screen.
+- **Snapmaker U1 motor vibration compensation** - firmware 2.2.0's calibration, with a before and after check.
+- **Snapmaker U1 detection settings and SpoolLink** - bed and print detection levels (#2432), and SpoolLink tags read and written both ways with "Remember this tag?" (#2246).
+
+**Printing**
+
+- **Nozzle size checks** - a print sliced for another nozzle asks first, including one started from a slicer or web page, and an opted-in upload hold also covers nozzle size.
+- **Motor sync step at print start** (#1880) - AWD printers running `SYNC_MOTORS` see a Syncing Motors step.
+- **Bed plate setting** (#2383) - warns when a file was sliced for another plate, and can print at your plate's bed temperature with the HelixPrint plugin.
+
+**Printers**
+
+- **More toolhead pictures** (#1873) - EVA 2.4, the Qidi X-3 series head and the Dragon Burner.
+- **Elegoo Centauri Carbon preset**, a K1 purge-chute X jog, and Z offset calibration on eddy probes.
+- **Forge-X: update from Mainsail and Fluidd** (#2147) - on the Stable channel, keeping your settings.
+
+### Changed
+
+- **Updates carry post-quantum signatures** (#2434) - an update installs only when its Ed25519, ML-DSA-87 and SLH-DSA signatures all verify.
+- **Belt Balance** - the belt check has a new name.
+- **The spool screen is named Filament Management.**
+- **Config edits restart Klipper with RESTART** instead of FIRMWARE_RESTART, so the printer's boards are not reset, and a running print refuses a restart.
+- **Install guide** - a short chooser with its own page per platform, plus pages on beta releases and going back to stable.
+- **Lower memory use**, and the K1 and other MIPS printers page in less of the program from flash.
+- **Smoother scrolling and faster touch** on Raspberry Pi class boards and the Snapmaker U1.
+
+### Fixed
+
+- **Cancel and long operations during print start** - a print start longer than ten minutes no longer reads as failed, a cancel waits for the start macro, and long loads and unloads no longer time out early.
+- **A spool is never lost when a move is refused.**
+- **Lane edits and colors** - edits keep their colors until the printer confirms them, and Blue and Teal are named right.
+- **Tool numbers follow the printer** (#2297) - remapped or out-of-order tools no longer show "Tool is not assigned".
+- **AFC** - lanes keep their own spool when tools move, and a carriage machine no longer picks a wrong current lane (#2359).
+- **Happy Hare** - weights, dryer time, path position, endless spool groups and the tool map read correctly.
+- **QIDI** - the chamber light turns off when the screen sleeps (#2344), the Q2 and Plus 4 are told apart (#2351), and a power-loss resume shows its thumbnail (#2342).
+- **Settings after an update** (#2350) - an install no longer adopts another install's settings folder.
+- **Klipper starts after a reboot on the WonderMaker ZR Ultra S** (#2336).
+- **Remote screen on 24-bit displays** (#2334), and the wake tap no longer clicks what is under it.
+- **Android** - Display Sleep works on tablets that stay awake, and a lost graphics context recovers (#2370).
+- **Probe after switching from a K2** to a printer HelixScreen cannot name.
+- **Debug bundles** no longer stall on hosts with a huge system log.
+
+Every change, with the details, is in the 1.2.0-beta entries of the [changelog](https://github.com/prestonbrown/helixscreen/blob/main/CHANGELOG.md).

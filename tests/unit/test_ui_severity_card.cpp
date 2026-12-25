@@ -1,0 +1,319 @@
+// Copyright (C) 2025-2026 356C LLC
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+/**
+ * @file test_ui_severity_card.cpp
+ * @brief Severity card and row widgets: theme-driven borders and per-severity icons.
+ */
+
+#include "ui_nav_manager.h"
+#include "ui_settings_hardware_health.h"
+#include "ui_severity_card.h"
+
+#include "../lvgl_ui_test_fixture.h"
+#include "app_globals.h"
+#include "core/static_panel_registry.h"
+#include "core/subject.h"
+#include "core/update_queue.h"
+#include "hardware_validator.h"
+#include "printer_hardware_validation_state.h"
+#include "printer_state.h"
+#include "theme_manager.h"
+
+#include <array>
+#include <string>
+
+#include "../catch_amalgamated.hpp"
+
+static ThemePalette make_base_test_palette() {
+    ThemePalette p = {};
+    p.screen_bg = lv_color_hex(0x121212);
+    p.overlay_bg = lv_color_hex(0x1E1E1E);
+    p.card_bg = lv_color_hex(0x2D2D2D);
+    p.elevated_bg = lv_color_hex(0x424242);
+    p.border = lv_color_hex(0x424242);
+    p.text = lv_color_hex(0xE0E0E0);
+    p.text_muted = lv_color_hex(0xB0B0B0);
+    p.text_subtle = lv_color_hex(0x757575);
+    p.primary = lv_color_hex(0xFF5722);
+    p.secondary = lv_color_hex(0xFF8A65);
+    p.tertiary = lv_color_hex(0xFFAB91);
+    p.info = lv_color_hex(0x42A5F5);
+    p.success = lv_color_hex(0x66BB6A);
+    p.warning = lv_color_hex(0xFFA726);
+    p.danger = lv_color_hex(0xEF5350);
+    p.focus = lv_color_hex(0x4FC3F7);
+    return p;
+}
+
+TEST_CASE_METHOD(LVGLUITestFixture,
+                 "ui_severity_card: each severity's border follows the theme palette",
+                 "[reactive-severity][reactive]") {
+    struct Card {
+        const char* severity;
+        StyleRole role;
+        uint32_t themed;
+        lv_obj_t* obj = nullptr;
+    };
+    Card cards[] = {{"info", StyleRole::SeverityInfo, 0x0000FF},
+                    {"warning", StyleRole::SeverityWarning, 0xFFFF00},
+                    {"error", StyleRole::SeverityDanger, 0xFF0000},
+                    {"success", StyleRole::SeveritySuccess, 0x00FF00}};
+    for (auto& card : cards) {
+        CAPTURE(card.severity);
+        const char* attrs[] = {"severity", card.severity, nullptr};
+        card.obj = static_cast<lv_obj_t*>(lv_xml_create(test_screen(), "severity_card", attrs));
+        REQUIRE(card.obj != nullptr);
+
+        lv_style_t* shared = ThemeManager::instance().get_style(card.role);
+        REQUIRE(shared != nullptr);
+        lv_style_value_t value;
+        REQUIRE(lv_style_get_prop(shared, LV_STYLE_BORDER_COLOR, &value) == LV_STYLE_RES_FOUND);
+        CHECK(lv_color_eq(lv_obj_get_style_border_color(card.obj, LV_PART_MAIN), value.color));
+    }
+
+    // An inline style would not follow the theme; only the shared style does.
+    ThemePalette palette = make_base_test_palette();
+    palette.info = lv_color_hex(0x0000FF);
+    palette.warning = lv_color_hex(0xFFFF00);
+    palette.danger = lv_color_hex(0xFF0000);
+    palette.success = lv_color_hex(0x00FF00);
+    palette.border_radius = 8;
+    palette.border_opacity = 100;
+    ThemeManager::instance().preview_palette(palette);
+    lv_obj_report_style_change(nullptr);
+
+    for (const auto& card : cards) {
+        CAPTURE(card.severity);
+        CHECK(lv_color_eq(lv_obj_get_style_border_color(card.obj, LV_PART_MAIN),
+                          lv_color_hex(card.themed)));
+        lv_obj_delete(card.obj);
+    }
+}
+
+// Severity Icon Selection
+// A hardware issue row must be readable as critical-or-not from its glyph.
+// Color alone carries too little on a small panel, and the headline badge
+// above the list already separates the two by shape.
+
+/// Names of the four icons a severity_card row defines, all hidden until
+/// ui_severity_card_finalize() unhides the one matching the row's severity.
+static constexpr const char* kSeverityIconNames[] = {"icon_info", "icon_success", "icon_warning",
+                                                     "icon_error"};
+
+/// Build a hardware_issue_row at the given severity and finalize it.
+static lv_obj_t* make_severity_row(lv_obj_t* parent, const char* severity) {
+    const char* attrs[] = {"severity", severity, nullptr};
+    lv_obj_t* row = static_cast<lv_obj_t*>(lv_xml_create(parent, "hardware_issue_row", attrs));
+    if (row) {
+        ui_severity_card_finalize(row);
+    }
+    return row;
+}
+
+/// The name of the single icon left visible on a row.
+static std::string visible_icon_name(lv_obj_t* row) {
+    std::string found;
+    for (const char* name : kSeverityIconNames) {
+        lv_obj_t* icon = lv_obj_find_by_name(row, name);
+        REQUIRE(icon != nullptr);
+        if (!lv_obj_is_hidden(icon)) {
+            REQUIRE(found.empty());
+            found = name;
+        }
+    }
+    return found;
+}
+
+TEST_CASE_METHOD(LVGLUITestFixture, "ui_severity_card: finalize unhides one icon per severity",
+                 "[reactive-severity][hardware]") {
+    struct Expectation {
+        const char* severity;
+        const char* icon_name;
+    };
+    const Expectation cases[] = {{"info", "icon_info"},
+                                 {"warning", "icon_warning"},
+                                 {"error", "icon_error"},
+                                 {"success", "icon_success"}};
+
+    std::string warning_glyph;
+    std::string error_glyph;
+    for (const auto& c : cases) {
+        INFO("severity=" << c.severity);
+        lv_obj_t* row = make_severity_row(test_screen(), c.severity);
+        REQUIRE(row != nullptr);
+
+        REQUIRE(visible_icon_name(row) == c.icon_name);
+        const std::string glyph = lv_label_get_text(lv_obj_find_by_name(row, c.icon_name));
+        REQUIRE_FALSE(glyph.empty());
+        if (std::string(c.severity) == "warning") {
+            warning_glyph = glyph;
+        } else if (std::string(c.severity) == "error") {
+            error_glyph = glyph;
+        }
+
+        lv_obj_delete(row);
+    }
+    CHECK(warning_glyph != error_glyph);
+}
+
+// notification_history_item: the same four-icon column, bound to a subject
+// A history row is built by <repeat> with its severity in a per-row int
+// subject (0 info, 1 success, 2 warning, 3 error), so the icon and the left
+// border follow the subject rather than a finalize pass.
+
+namespace {
+
+/// One notification_history_item bound to subjects this struct owns.
+struct BoundHistoryRow {
+    explicit BoundHistoryRow(lv_obj_t* parent, int severity_value) {
+        // Each row gets its own names, as each <repeat> row does.
+        static int next_id = 0;
+        const std::string suffix = std::to_string(next_id++);
+        severity_name = "severity_test_row_severity_" + suffix;
+        title_name = "severity_test_row_title_" + suffix;
+        severity.init_int(severity_value);
+        title.init_string(title_buf, nullptr, sizeof(title_buf), "Row");
+        lv_xml_register_subject(nullptr, severity_name.c_str(), &severity);
+        lv_xml_register_subject(nullptr, title_name.c_str(), &title);
+        const char* attrs[] = {"severity_subject", severity_name.c_str(), "title_subject",
+                               title_name.c_str(), nullptr};
+        row = static_cast<lv_obj_t*>(lv_xml_create(parent, "notification_history_item", attrs));
+    }
+    ~BoundHistoryRow() {
+        if (row) {
+            lv_obj_delete(row);
+        }
+        lv_xml_unregister_subject(nullptr, severity_name.c_str());
+        lv_xml_unregister_subject(nullptr, title_name.c_str());
+        severity.reset();
+        title.reset();
+    }
+    BoundHistoryRow(const BoundHistoryRow&) = delete;
+    BoundHistoryRow& operator=(const BoundHistoryRow&) = delete;
+
+    std::string severity_name;
+    std::string title_name;
+    helix::Subject severity{};
+    helix::Subject title{};
+    char title_buf[16]{};
+    lv_obj_t* row = nullptr;
+};
+
+} // namespace
+
+TEST_CASE_METHOD(LVGLUITestFixture,
+                 "notification_history_item: the severity subject picks one icon and the border",
+                 "[reactive-severity][notification_history]") {
+    struct Expectation {
+        int severity;
+        const char* icon_name;
+        const char* color_token;
+    };
+    const Expectation cases[] = {{0, "icon_info", "info"},
+                                 {1, "icon_success", "success"},
+                                 {2, "icon_warning", "warning"},
+                                 {3, "icon_error", "danger"}};
+
+    for (const auto& c : cases) {
+        INFO("severity=" << c.severity);
+        BoundHistoryRow bound(test_screen(), c.severity);
+        REQUIRE(bound.row != nullptr);
+
+        CHECK(visible_icon_name(bound.row) == c.icon_name);
+        CHECK(lv_color_eq(lv_obj_get_style_border_color(bound.row, LV_PART_MAIN),
+                          theme_manager_get_color(c.color_token)));
+    }
+
+    // A row the <repeat> rebinds to another entry follows its subject.
+    BoundHistoryRow bound(test_screen(), 0);
+    REQUIRE(bound.row != nullptr);
+    REQUIRE(visible_icon_name(bound.row) == "icon_info");
+    lv_subject_set_int(&bound.severity, 3);
+    CHECK(visible_icon_name(bound.row) == "icon_error");
+    CHECK(lv_color_eq(lv_obj_get_style_border_color(bound.row, LV_PART_MAIN),
+                      theme_manager_get_color("danger")));
+}
+
+TEST_CASE_METHOD(LVGLUITestFixture,
+                 "Hardware Health rows name their hardware and offer what their state allows",
+                 "[reactive-severity][hardware]") {
+    std::array<lv_obj_t*, kUiPanelCount> panels{};
+    for (auto& p : panels) {
+        p = lv_obj_create(lv_screen_active());
+    }
+    NavigationManager::instance().set_panels(panels.data());
+
+    using helix::inventory::Item;
+    using helix::inventory::Kind;
+    using helix::inventory::State;
+    HardwareValidationResult result;
+    auto missing_led =
+        HardwareIssue::warning("neopixel chamber_light", HardwareType::LED, "LED strip missing");
+    missing_led.kind = Kind::Led;
+    result.expected_missing.push_back(missing_led);
+    auto new_fan = HardwareIssue::info("fan_generic nevermore", HardwareType::FAN, "Fan available");
+    new_fan.kind = Kind::Fan;
+    result.newly_discovered.push_back(new_fan);
+    result.items = {Item{"neopixel chamber_light", Kind::Led, State::Acknowledged, false},
+                    Item{"fan_generic nevermore", Kind::Fan, State::New, true},
+                    Item{"fan", Kind::Fan, State::InUse, true},
+                    Item{"extruder1", Kind::Extruder, State::Acknowledged, true}};
+    auto& validation = get_printer_state().hardware_validation_state();
+    result.not_a_tool_applies = true;
+    validation.set_hardware_validation_result(result);
+
+    auto& overlay = helix::settings::get_hardware_health_overlay();
+    overlay.set_printer_state(&get_printer_state());
+    REQUIRE(overlay.show(lv_screen_active()));
+    helix::ui::UpdateQueue::instance().drain();
+    process_lvgl(20);
+
+    auto only_row = [](const char* list_name) {
+        lv_obj_t* list = lv_obj_find_by_name(lv_screen_active(), list_name);
+        REQUIRE(list != nullptr);
+        REQUIRE(lv_obj_get_child_count(list) == 1);
+        return lv_obj_get_child(list, 0);
+    };
+    auto text_of = [](lv_obj_t* row, const char* name) {
+        lv_obj_t* label = lv_obj_find_by_name(row, name);
+        REQUIRE(label != nullptr);
+        return std::string(lv_label_get_text(label));
+    };
+    auto hidden = [](lv_obj_t* row, const char* name) {
+        lv_obj_t* obj = lv_obj_find_by_name(row, name);
+        REQUIRE(obj != nullptr);
+        return lv_obj_is_hidden(obj);
+    };
+
+    // Not found: re-point it, or ignore it.
+    lv_obj_t* missing = only_row("warning_issues_list");
+    CHECK(text_of(missing, "hardware_name") == "neopixel chamber_light");
+    CHECK(text_of(missing, "issue_message") == "LED strip missing");
+    CHECK_FALSE(hidden(missing, "primary_btn"));
+    CHECK_FALSE(hidden(missing, "secondary_btn"));
+
+    // New: its setup step, or ignore it.
+    lv_obj_t* discovered = only_row("info_issues_list");
+    CHECK(text_of(discovered, "hardware_name") == "fan_generic nevermore");
+    CHECK_FALSE(hidden(discovered, "primary_btn"));
+    CHECK_FALSE(hidden(discovered, "secondary_btn"));
+
+    // Everything else, by state: in use offers nothing, an accepted extruder can be
+    // marked Not a tool.
+    lv_obj_t* all = lv_obj_find_by_name(lv_screen_active(), "inventory_list");
+    REQUIRE(all != nullptr);
+    REQUIRE(lv_obj_get_child_count(all) == 2);
+    lv_obj_t* in_use = lv_obj_get_child(all, 0);
+    CHECK(text_of(in_use, "hardware_name") == "fan");
+    CHECK(hidden(in_use, "primary_btn"));
+    CHECK(hidden(in_use, "secondary_btn"));
+    lv_obj_t* extruder = lv_obj_get_child(all, 1);
+    CHECK(text_of(extruder, "hardware_name") == "extruder1");
+    CHECK_FALSE(hidden(extruder, "primary_btn"));
+
+    validation.set_hardware_validation_result({});
+    StaticPanelRegistry::instance().destroy_all();
+    helix::ui::UpdateQueue::instance().drain();
+    process_lvgl(20);
+}

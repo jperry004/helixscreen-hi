@@ -1,0 +1,159 @@
+#!/usr/bin/env bats
+# SPDX-License-Identifier: GPL-3.0-or-later
+# pre-push trusting a make land-gate PASS (.githooks/lib/land-gate-stamp.sh).
+
+load helpers
+
+HOOK="$BATS_TEST_DIRNAME/../../.githooks/pre-push"
+STAMP_LIB="$BATS_TEST_DIRNAME/../../.githooks/lib/land-gate-stamp.sh"
+
+setup() {
+    export HELIX_LAND_GATE_STAMP_DIR="$BATS_TEST_TMPDIR/stamps"
+    export HELIX_LAND_GATE_SHARED_STAMP_DIR="$BATS_TEST_TMPDIR/shared-stamps"
+    mock_command_script ssh 'while [ $# -gt 0 ]; do case "$1" in -o) shift 2 ;; *) break ;; esac; done
+echo "$1" >> "$BATS_TEST_TMPDIR/ssh-calls"
+case "$1" in
+    down.*) echo "ssh: connect to host $1 port 22: Connection refused" >&2; exit 255 ;;
+    hang.*) exec sleep 30 ;;
+    quiet.*) exit 0 ;;
+esac
+XDG_STATE_HOME="$BATS_TEST_TMPDIR/remote/$1" exec sh -c "$2"'
+    unset HELIX_PREPUSH_FULL HELIX_PREPUSH_IN_PLACE
+    ROOT="$BATS_TEST_TMPDIR/repo"
+    git init -q -b main "$ROOT"
+    git -C "$ROOT" config user.email t@t
+    git -C "$ROOT" config user.name t
+    mkdir -p "$ROOT/scripts" "$ROOT/lib"
+    printf '#!/bin/sh\necho "ran: quality-checks"\n' >"$ROOT/scripts/quality-checks.sh"
+    chmod +x "$ROOT/scripts/quality-checks.sh"
+    local gate
+    for gate in check_clang_diagnostics check_patch_drift; do
+        printf 'print("ran: %s")\n' "$gate" >"$ROOT/scripts/$gate.py"
+    done
+    touch "$ROOT/lib/.keep"
+    echo base >"$ROOT/f"
+    git -C "$ROOT" add -A
+    git -C "$ROOT" commit -qm base
+    BASE=$(git -C "$ROOT" rev-parse HEAD)
+    echo tip >"$ROOT/f"
+    git -C "$ROOT" commit -qam tip
+    TIP=$(git -C "$ROOT" rev-parse HEAD)
+}
+
+stamp() { # <sha>: what make land-gate records on a PASS
+    (cd "$ROOT" && . "$STAMP_LIB" && land_gate_stamp_write "$1")
+}
+
+remote_stamp() { # <host> <sha>: a gate on that host passed sha, in a clone of its own
+    (cd "$ROOT" && unset HELIX_LAND_GATE_SHARED_STAMP_DIR \
+        && XDG_STATE_HOME="$BATS_TEST_TMPDIR/remote/$1" \
+           HELIX_LAND_GATE_STAMP_DIR="$BATS_TEST_TMPDIR/clone-on-$1" \
+           bash -c '. "$1" && land_gate_stamp_write "$2"' _ "$STAMP_LIB" "$2")
+}
+
+gate_hosts() { printf 'HELIX_LAND_GATE_HOSTS=%s\n' "$1" >"$HELIX_BUILD_HOSTS_FILE"; }
+
+run_hook() { # push TIP to a remote that has BASE
+    run env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY \
+        bash -c 'cd "$1" && printf "refs/heads/main %s refs/heads/main %s\n" "$2" "$3" | bash "$4"' \
+        _ "$ROOT" "$TIP" "$BASE" "$HOOK"
+}
+
+@test "a tip the land-gate passed skips the sweep and runs drift alone" {
+    stamp "$TIP"
+    run_hook
+    [ "$status" -eq 0 ]
+    contains "make land-gate passed ${TIP:0:9}" "$output"
+    lacks "ran: quality-checks" "$output"
+    contains "ran: check_patch_drift" "$output"
+}
+
+@test "an annotated tag on a stamped commit counts as gated" {
+    stamp "$TIP"
+    git -C "$ROOT" tag -a -m rel v1 "$TIP"
+    TAG_OBJ=$(git -C "$ROOT" rev-parse v1)
+    [ "$TAG_OBJ" != "$TIP" ]
+    run env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY \
+        bash -c 'cd "$1" && printf "refs/tags/v1 %s refs/tags/v1 %s\n" "$2" "$3" | bash "$4"' \
+        _ "$ROOT" "$TAG_OBJ" "0000000000000000000000000000000000000000" "$HOOK"
+    [ "$status" -eq 0 ]
+    contains "make land-gate passed ${TIP:0:9}" "$output"
+    lacks "ran: quality-checks" "$output"
+}
+
+@test "a stamp for another commit skips nothing" {
+    stamp "$BASE"
+    run_hook
+    [ "$status" -eq 0 ]
+    lacks "land-gate passed" "$output"
+    contains "ran: quality-checks" "$output"
+    echo in-flight >"$ROOT/f"
+    run_hook
+    [ "$status" -eq 0 ]
+    contains "ran: quality-checks" "$output"
+    contains "ran: check_clang_diagnostics" "$output"
+}
+
+@test "a gate host holding a record of the exact tip skips the sweep and caches it here" {
+    remote_stamp gate.invalid "$TIP"
+    gate_hosts down.invalid,gate.invalid
+    run_hook
+    [ "$status" -eq 0 ]
+    contains "make land-gate passed ${TIP:0:9} on gate.invalid; skipping" "$output"
+    lacks "ran: quality-checks" "$output"
+    contains "ran: check_patch_drift" "$output"
+    [ "$(cat "$BATS_TEST_TMPDIR/ssh-calls")" = "$(printf 'down.invalid\ngate.invalid')" ]
+    grep -q "^host gate.invalid" "$HELIX_LAND_GATE_STAMP_DIR/$TIP"
+    # The next push of the same tip finds the cached record and asks nobody.
+    rm "$BATS_TEST_TMPDIR/ssh-calls"
+    run_hook
+    [ "$status" -eq 0 ]
+    contains "make land-gate passed ${TIP:0:9}" "$output"
+    lacks "ran: quality-checks" "$output"
+    [ ! -e "$BATS_TEST_TMPDIR/ssh-calls" ]
+}
+
+@test "a gate host with no usable record runs the sweep and says why in one line" {
+    local row host sha why start
+    # host | commit its record names | what the hook says about it
+    for row in "gate.invalid|$BASE|no record" "down.invalid|$TIP|refused" \
+        "hang.invalid|$TIP|timeout after 1s" "quiet.invalid|$TIP|answered without the record token"; do
+        IFS='|' read -r host sha why <<< "$row"
+        remote_stamp "$host" "$sha"
+        gate_hosts "$host"
+        start=$(date +%s)
+        HELIX_HOST_PROBE_SECS=1 run_hook
+        [ "$status" -eq 0 ] && [[ "$output" == *"ran: quality-checks"* ]] \
+            && [[ "$output" == *"($host: $why); running the sweep"* ]] \
+            && [ "$(grep -c "$host" <<<"$output")" -eq 1 ] \
+            && [ $(($(date +%s) - start)) -le 10 ] \
+            && [ ! -e "$HELIX_LAND_GATE_STAMP_DIR/$TIP" ] \
+            || { echo "row $row: status $status: $output"; return 1; }
+    done
+}
+
+@test "a stamp is written to the clone and to the record every clone on the host shares" {
+    stamp "$TIP"
+    [ -f "$HELIX_LAND_GATE_STAMP_DIR/$TIP" ]
+    [ -f "$HELIX_LAND_GATE_SHARED_STAMP_DIR/$TIP" ]
+    grep -q "^make land-gate PASS at " "$HELIX_LAND_GATE_SHARED_STAMP_DIR/$TIP"
+    grep -qx "host $(hostname)" "$HELIX_LAND_GATE_SHARED_STAMP_DIR/$TIP"
+    grep -qx "repo $ROOT" "$HELIX_LAND_GATE_SHARED_STAMP_DIR/$TIP" \
+        || grep -qx "repo $(cd "$ROOT" && pwd -P)" "$HELIX_LAND_GATE_SHARED_STAMP_DIR/$TIP"
+    # Another clone on this host, with no stamp of its own, reads the shared one.
+    rm "$HELIX_LAND_GATE_STAMP_DIR/$TIP"
+    (cd "$ROOT" && . "$STAMP_LIB" && land_gate_passed "$TIP")
+    run bash -c '. "$1" && land_gate_passed "$2"' _ "$STAMP_LIB" "$BASE"
+    [ "$status" -ne 0 ]
+}
+
+@test "a SHA that is not hex, or a host name that is not one, never reaches ssh" {
+    run env HELIX_LAND_GATE_HOSTS=gate.invalid bash -c '. "$1" && land_gate_ask_hosts "$2"' _ "$STAMP_LIB" "abc;touch x"
+    [ "$status" -ne 0 ]
+    run env HELIX_LAND_GATE_HOSTS='-oProxyCommand=x,a;b' bash -c '. "$1" && land_gate_ask_hosts "$2"' _ "$STAMP_LIB" "$TIP"
+    [ "$status" -ne 0 ]
+    contains "-oProxyCommand=x: not a host name" "$output"
+    contains "a;b: not a host name" "$output"
+    [ ! -e "$BATS_TEST_TMPDIR/ssh-calls" ]
+}
+

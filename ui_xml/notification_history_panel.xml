@@ -1,0 +1,40 @@
+<?xml version="1.0"?>
+<!-- Copyright (C) 2025-2026 356C LLC -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Notification History Panel - Review past notifications -->
+<component>
+  <view name="notification_history_panel"
+        extends="lv_obj" width="#overlay_width_transient" height="100%" align="right_mid" style_bg_opa="255"
+        style_bg_color="#screen_bg" style_border_width="0" style_pad_all="0" flex_flow="column">
+    <!-- Header Bar (uses improved header_bar component) -->
+    <header_bar name="overlay_header" title="Notifications">
+      <header_bar-actions>
+        <header_action name="btn_printer_events"
+                       icon="script_text" text="Printer Events" callback="on_open_printer_events"/>
+        <header_action name="btn_clear_all" text="Clear All" callback="on_notification_history_clear">
+          <bind_flag_if_eq subject="notification_has_entries" flag="hidden" ref_value="0"/>
+        </header_action>
+      </header_bar-actions>
+    </header_bar>
+    <!-- Content Area (scrollable, hidden when no entries) -->
+    <lv_obj name="overlay_content"
+            width="100%" flex_grow="1" style_pad_all="#space_lg" style_pad_gap="#space_sm" flex_flow="column"
+            scrollbar_mode="active">
+      <bind_flag_if_eq subject="notification_has_entries" flag="hidden" ref_value="0"/>
+      <!-- Sole child: rebuilt rows append to the end of their parent. -->
+      <repeat count="notification_row_count">
+        <notification_history_item severity_subject="notification_row_severity_${i}"
+                                   title_subject="notification_row_title_${i}"
+                                   message_subject="notification_row_message_${i}"
+                                   has_message_subject="notification_row_has_message_${i}"
+                                   timestamp_subject="notification_row_time_${i}"
+                                   has_action_subject="notification_row_has_action_${i}"
+                                   click_callback="on_notification_item_clicked" row_index="${i}"/>
+      </repeat>
+    </lv_obj>
+    <!-- Empty state (shown when no notifications) -->
+    <empty_state name="empty_state"
+                 flex_grow="1" icon="bell" icon_size="xl" icon_variant="muted" text="No notifications"
+                 shown_subject="notification_has_entries"/>
+  </view>
+</component>

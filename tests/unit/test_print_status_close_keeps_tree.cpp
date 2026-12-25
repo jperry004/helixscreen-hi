@@ -1,0 +1,374 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+/**
+ * @file test_print_status_close_keeps_tree.cpp
+ * @brief Closing print status decides, at that moment, whether its tree survives
+ *
+ * On a low-memory host the print status widget tree is destroyed when the
+ * overlay closes, to give back its ~400-800KB. While a job holds the machine
+ * that trade is wrong: the user comes back to a preview rebuilt from nothing.
+ * These cases open the real overlay through PrintStatusPanel::push_overlay(),
+ * close it through NavigationManager's close paths (back, navbar, overlay stack
+ * clear; animations off), and read what the panel kept. A close callback that
+ * runs a tick late is modeled by taking it off the widget and calling it after
+ * the tree was pushed again.
+ */
+
+#include "ui_gcode_viewer.h"
+#include "ui_nav_manager.h"
+#include "ui_panel_print_status.h"
+
+#include "../lvgl_ui_test_fixture.h"
+#include "../test_helpers/navigation_manager_test_access.h"
+#include "../test_helpers/print_exclude_object_manager_test_access.h"
+#include "../test_helpers/print_state_test_drivers.h"
+#include "../test_helpers/print_status_panel_test_access.h"
+#include "../test_helpers/widget_in_tree.h"
+#include "app_globals.h"
+#include "core/update_queue.h"
+#include "display_settings_manager.h"
+#include "memory_utils.h"
+#include "printer_state.h"
+
+#include <string>
+
+#include "../catch_amalgamated.hpp"
+
+using namespace helix;
+
+namespace {
+
+MemoryInfo low_memory_host() {
+    MemoryInfo info;
+    info.total_kb = 128 * 1024;
+    info.available_kb = 18 * 1024;
+    info.free_kb = 4 * 1024;
+    return info;
+}
+
+/// A 128 MB board between pressure spikes: memory is not low, but the tier is small.
+MemoryInfo small_board_host() {
+    MemoryInfo info;
+    info.total_kb = 128 * 1024;
+    info.available_kb = 80 * 1024;
+    info.free_kb = 40 * 1024;
+    return info;
+}
+
+MemoryInfo roomy_host() {
+    MemoryInfo info;
+    info.total_kb = 4 * 1024 * 1024;
+    info.available_kb = 3 * 1024 * 1024;
+    info.free_kb = 2 * 1024 * 1024;
+    return info;
+}
+
+/// Home as the active main panel, animations off, and a low-memory host unless
+/// a case says otherwise.
+class PrintStatusCloseFixture : public LVGLUITestFixture {
+  public:
+    PrintStatusCloseFixture() {
+        animations_were_enabled_ = DisplaySettingsManager::instance().get_animations_enabled();
+        DisplaySettingsManager::instance().set_animations_enabled(false);
+
+        home_widget_ = lv_obj_create(test_screen());
+        lv_obj_t* panels[kUiPanelCount] = {nullptr};
+        panels[static_cast<int>(PanelId::Home)] = home_widget_;
+        NavigationManager::instance().set_panels(panels);
+
+        use_memory(low_memory_host);
+        set_wire_state(PrintJobState::STANDBY);
+    }
+
+    ~PrintStatusCloseFixture() override {
+        // The cached tree is process-wide: leave none behind for the next case,
+        // which starts from a torn-down panel the way a printer switch leaves it.
+        NavigationManagerTestAccess::set_panel_stack(NavigationManager::instance(), {home_widget_});
+        PrintStatusPanel::destroy_cached_overlay(
+            helix::ui::PrintStatusTreeDestroyCause::PanelRegistryTeardown);
+        drain();
+        process_lvgl(20);
+        set_wire_state(PrintJobState::STANDBY);
+        use_memory(get_system_memory_info);
+        DisplaySettingsManager::instance().set_animations_enabled(animations_were_enabled_);
+    }
+
+    static void drain() {
+        helix::ui::UpdateQueue::instance().drain_until_empty();
+    }
+
+    static void set_wire_state(PrintJobState wire) {
+        helix::test::set_wire_state(get_printer_state(), wire);
+        drain();
+    }
+
+    static void use_memory(MemoryInfo (*source)()) {
+        PrintStatusPanelTestAccess::set_memory_info_source(source);
+    }
+
+    static PrintStatusPanel& panel() {
+        return get_global_print_status_panel();
+    }
+
+    static bool in_stack(lv_obj_t* tree) {
+        return NavigationManager::instance().is_panel_in_stack(tree);
+    }
+
+    /// Open print status over Home and settle.
+    lv_obj_t* open_print_status() {
+        REQUIRE(PrintStatusPanel::push_overlay(test_screen()));
+        drain();
+        lv_obj_t* tree = PrintStatusPanel::get_cached_overlay();
+        REQUIRE(tree != nullptr);
+        REQUIRE(in_stack(tree));
+        return tree;
+    }
+
+    /// Close it the way the back button does, then let the close callback and
+    /// any deferred deletion run.
+    void close_print_status(lv_obj_t* tree) {
+        NavigationManager::instance().go_back();
+        settle();
+        REQUIRE_FALSE(in_stack(tree));
+    }
+
+    /// Run queued updates, then LVGL ticks: deferred close callbacks, deferred
+    /// deletions, and the updates those queue.
+    void settle() {
+        drain();
+        process_lvgl(20);
+        drain();
+    }
+
+    /// The close callback print status registered on its last push, taken off
+    /// the widget so the case can decide when it runs.
+    static helix::OverlayCloseCallback take_close_callback(lv_obj_t* tree) {
+        helix::OverlayCloseCallback callback =
+            NavigationManagerTestAccess::take_overlay_close_callback(NavigationManager::instance(),
+                                                                     tree);
+        REQUIRE(callback);
+        return callback;
+    }
+
+  private:
+    lv_obj_t* home_widget_ = nullptr;
+    bool animations_were_enabled_ = true;
+};
+
+} // namespace
+
+TEST_CASE_METHOD(PrintStatusCloseFixture,
+                 "Print status rebuilt on screen keeps its width and shows live progress",
+                 "[print_status][destroy_on_close][1983]") {
+    set_wire_state(PrintJobState::PRINTING);
+    lv_obj_t* old_root = open_print_status();
+    lv_obj_update_layout(test_screen());
+    const int32_t width = lv_obj_get_width(old_root);
+
+    REQUIRE(panel().rebuild());
+    settle();
+
+    lv_obj_t* rebuilt = panel().get_panel();
+    REQUIRE(rebuilt != old_root);
+    CHECK(in_stack(rebuilt));
+    CHECK_FALSE(lv_obj_is_hidden(rebuilt));
+    lv_obj_update_layout(test_screen());
+    CHECK(lv_obj_get_width(rebuilt) == width);
+
+    nlohmann::json status;
+    status["print_stats"]["state"] = "printing";
+    status["virtual_sdcard"]["progress"] = 0.42;
+    get_printer_state().update_from_status(status);
+    drain();
+    lv_obj_t* percent = lv_obj_find_by_name(rebuilt, "print_percent");
+    REQUIRE(percent != nullptr);
+    CHECK(std::string(lv_label_get_text(percent)) == "42%");
+}
+
+TEST_CASE_METHOD(PrintStatusCloseFixture,
+                 "Print status keeps or destroys its tree from the job and memory at close",
+                 "[print_status][destroy_on_close][navigation]") {
+    constexpr auto kIdle = PrintJobState::STANDBY;
+    constexpr auto kPrinting = PrintJobState::PRINTING;
+    constexpr auto kDone = PrintJobState::COMPLETE;
+    struct Row {
+        const char* name;
+        bool connection_loss; ///< closed by the overlay stack clear, not the back button
+        PrintJobState at_open, at_close;
+        MemoryInfo (*memory_at_open)();
+        MemoryInfo (*memory_at_close)();
+        bool kept;
+    };
+    const Row row = GENERATE(
+        Row{"job started while open", false, kIdle, kPrinting, low_memory_host, low_memory_host,
+            true},
+        Row{"memory runs low", false, kDone, kDone, roomy_host, low_memory_host, false},
+        Row{"memory frees up", false, kDone, kDone, low_memory_host, roomy_host, true},
+        Row{"small board, no job", false, kDone, kDone, small_board_host, small_board_host, false},
+        Row{"small board, job", false, kPrinting, kPrinting, small_board_host, small_board_host,
+            true},
+        Row{"connection loss, job", true, kPrinting, kPrinting, low_memory_host, low_memory_host,
+            true},
+        Row{"connection loss, no job", true, kDone, kDone, low_memory_host, low_memory_host,
+            false});
+    CAPTURE(row.name);
+    use_memory(row.memory_at_open);
+    set_wire_state(row.at_open);
+    lv_obj_t* tree = open_print_status();
+    set_wire_state(row.at_close);
+    use_memory(row.memory_at_close);
+    if (row.connection_loss) {
+        NavigationManagerTestAccess::clear_overlay_stack(NavigationManager::instance());
+        settle();
+        REQUIRE_FALSE(in_stack(tree));
+    } else {
+        close_print_status(tree);
+    }
+
+    CHECK(PrintStatusPanel::get_cached_overlay() == (row.kept ? tree : nullptr));
+    CHECK(helix::test::widget_in_tree(tree) == row.kept);
+
+    if (row.kept) {
+        // The kept tree comes back without re-creation, and its next close still decides.
+        REQUIRE(open_print_status() == tree);
+        set_wire_state(kDone);
+        use_memory(low_memory_host);
+        close_print_status(tree);
+        CHECK(PrintStatusPanel::get_cached_overlay() == nullptr);
+    }
+}
+
+TEST_CASE_METHOD(PrintStatusCloseFixture,
+                 "A navbar close deactivates the print status tree it keeps",
+                 "[print_status][destroy_on_close][navigation]") {
+    set_wire_state(PrintJobState::PRINTING);
+    lv_obj_t* tree = open_print_status();
+    REQUIRE(PrintStatusPanelTestAccess::is_active(panel()));
+    lv_obj_t* viewer = PrintStatusPanelTestAccess::gcode_viewer(panel());
+    REQUIRE(viewer != nullptr);
+    // A print on screen has its viewer rendering.
+    helix::ui::gcode_viewer_set_paused(viewer, false);
+
+    NavigationManagerTestAccess::switch_to_panel(NavigationManager::instance(), PanelId::Home);
+    settle();
+
+    REQUIRE_FALSE(in_stack(tree));
+    CHECK(PrintStatusPanel::get_cached_overlay() == tree);
+    // A hidden viewer left rendering stalls its 2D catch-up, and the stall
+    // watchdog then reports a failed preview load on whatever screen is showing.
+    CHECK_FALSE(PrintStatusPanelTestAccess::is_active(panel()));
+    CHECK(helix::ui::gcode_viewer_is_paused(viewer));
+}
+
+TEST_CASE_METHOD(PrintStatusCloseFixture,
+                 "A close callback landing after the tree was pushed again leaves it on screen",
+                 "[print_status][destroy_on_close]") {
+    // A slide-out close takes the widget's close callback when the animation completes.
+    // Pushed again before then, the callback it takes is the one that push registered,
+    // and it runs against the re-shown tree.
+    set_wire_state(PrintJobState::COMPLETE);
+    lv_obj_t* tree = open_print_status();
+    (void)take_close_callback(tree); // the slide-out has not completed yet
+    close_print_status(tree);
+    REQUIRE(open_print_status() == tree);
+    helix::OverlayCloseCallback late_close = take_close_callback(tree);
+    late_close();
+    settle();
+
+    REQUIRE(PrintStatusPanel::get_cached_overlay() == tree);
+    REQUIRE(in_stack(tree));
+    CHECK(PrintStatusPanelTestAccess::is_active(panel()));
+
+    close_print_status(tree);
+    CHECK(PrintStatusPanel::get_cached_overlay() == nullptr);
+}
+
+TEST_CASE_METHOD(PrintStatusCloseFixture,
+                 "A tree kept through a close is released when the job ends while it is hidden",
+                 "[print_status][destroy_on_close]") {
+    set_wire_state(PrintJobState::PRINTING);
+    lv_obj_t* tree = open_print_status();
+    close_print_status(tree);
+    REQUIRE(PrintStatusPanel::get_cached_overlay() == tree);
+
+    set_wire_state(PrintJobState::COMPLETE);
+    settle();
+
+    CHECK(PrintStatusPanel::get_cached_overlay() == nullptr);
+    CHECK_FALSE(helix::test::widget_in_tree(tree));
+}
+
+// The tree is cheap; its viewer geometry is not, and kept past the job it sits
+// beside the next file's detail preview: two models at once (#2227).
+TEST_CASE_METHOD(PrintStatusCloseFixture,
+                 "A job ending keeps a hidden kept tree on a host with memory to spare, "
+                 "without its geometry",
+                 "[print_status][destroy_on_close][2227]") {
+    use_memory(roomy_host);
+    set_wire_state(PrintJobState::PRINTING);
+    lv_obj_t* tree = open_print_status();
+    close_print_status(tree);
+    REQUIRE(PrintStatusPanel::get_cached_overlay() == tree);
+
+    lv_obj_t* viewer = PrintStatusPanelTestAccess::gcode_viewer(panel());
+    REQUIRE(viewer != nullptr);
+    helix::ui::gcode_viewer_load_file(viewer, "assets/test_gcodes/pause_markers_demo.gcode");
+    REQUIRE(wait_until(
+        [&] {
+            drain();
+            return helix::ui::gcode_viewer_has_content(viewer);
+        },
+        10000));
+
+    set_wire_state(PrintJobState::COMPLETE);
+    settle();
+
+    CHECK(PrintStatusPanel::get_cached_overlay() == tree);
+    CHECK(helix::test::widget_in_tree(tree));
+    CHECK_FALSE(helix::ui::gcode_viewer_has_content(viewer));
+}
+
+TEST_CASE_METHOD(PrintStatusCloseFixture,
+                 "Print status opened while a job-end release is queued keeps its tree",
+                 "[print_status][destroy_on_close]") {
+    // Kept on this close because memory was plentiful; by the time the job-end
+    // release is queued, memory has run short.
+    use_memory(roomy_host);
+    set_wire_state(PrintJobState::COMPLETE);
+    lv_obj_t* tree = open_print_status();
+    close_print_status(tree);
+    REQUIRE(PrintStatusPanel::get_cached_overlay() == tree);
+
+    use_memory(low_memory_host);
+    PrintStatusPanelTestAccess::queue_job_end_release();
+    // Opened before the release lands. The push is queued behind it, so the
+    // tree is not in the navigation stack when the release checks.
+    REQUIRE(PrintStatusPanel::push_overlay(test_screen()));
+    settle();
+
+    CHECK(PrintStatusPanel::get_cached_overlay() == tree);
+    CHECK(in_stack(tree));
+}
+
+TEST_CASE_METHOD(PrintStatusCloseFixture,
+                 "An exclusion in its undo window is still sent after a layout rebuild",
+                 "[print_status][runtime-rotation][exclude]") {
+    use_memory(roomy_host);
+    set_wire_state(PrintJobState::PRINTING);
+    open_print_status();
+    helix::ui::PrintExcludeObjectManager* manager =
+        PrintStatusPanelTestAccess::exclude_manager(panel());
+    REQUIRE(manager != nullptr);
+    PrintExcludeObjectManagerTestAccess::confirm_exclude(*manager, "part_1");
+    REQUIRE(manager->has_pending_timer());
+
+    REQUIRE(panel().rebuild());
+    settle();
+
+    manager = PrintStatusPanelTestAccess::exclude_manager(panel());
+    REQUIRE(manager != nullptr);
+    REQUIRE(manager->has_pending_timer());
+    PrintExcludeObjectManagerTestAccess::expire_undo_window(*manager);
+    CHECK(PrintExcludeObjectManagerTestAccess::is_awaiting_confirmation(*manager, "part_1"));
+    drain();
+}

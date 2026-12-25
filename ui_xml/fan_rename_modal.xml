@@ -1,0 +1,24 @@
+<?xml version="1.0"?>
+<!-- Copyright (C) 2025-2026 356C LLC -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Fan Rename Modal - Rename a fan's display name -->
+<!-- NOTE: Backdrop created programmatically by Modal system -->
+<component>
+  <view name="fan_rename_modal" extends="dialog_frame" title="Rename Fan" icon="fan">
+    <!-- Current name display -->
+    <lv_obj width="100%"
+            height="content" flex_flow="row" style_flex_main_place="start" style_pad_all="0" style_pad_gap="#space_xs">
+      <text_small text="Current name:"/>
+      <text_small name="fan_rename_current_name" bind_text="fan_rename_old_name" style_text_color="#success"/>
+    </lv_obj>
+    <!-- New name input -->
+    <text_input name="fan_rename_new_name_input"
+                width="100%" height="#input_height" placeholder_text="New fan name" placeholder_tag="New fan name"
+                translation_tag="New fan name" style_margin_top="#space_sm"/>
+    <dialog_frame-footer>
+      <modal_button_row primary_text="Rename"
+                        secondary_text="Cancel" primary_callback="on_fan_rename_confirm"
+                        secondary_callback="on_fan_rename_cancel"/>
+    </dialog_frame-footer>
+  </view>
+</component>

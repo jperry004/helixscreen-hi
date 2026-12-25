@@ -1,0 +1,15 @@
+<?xml version="1.0"?>
+<!-- Copyright (C) 2026 356C LLC -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<component>
+  <!-- A "Disconnected" chip for a filament unit its backend reports offline.
+       Shown while the bound subject is 1. -->
+  <api>
+    <prop name="disconnected" type="subject" default="ams_env_ind_off_flag"/>
+  </api>
+  <view name="ams_disconnected_chip"
+        extends="status_pill" text="Disconnected" variant="warning" radius="9999" pad_ver="0" clickable="false"
+        event_bubble="true">
+    <bind_flag_if_eq subject="$disconnected" flag="hidden" ref_value="0"/>
+  </view>
+</component>

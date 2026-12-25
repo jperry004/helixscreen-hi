@@ -1,0 +1,326 @@
+// Copyright (C) 2025-2026 356C LLC
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include "../../include/moonraker_api.h"
+#include "../../include/moonraker_client.h"
+#include "../../include/moonraker_client_mock.h"
+#include "../../include/moonraker_file_api.h"
+#include "../../include/ui_print_select_usb_source.h"
+#include "../../lvgl/lvgl.h"
+#include "../lvgl_test_fixture.h"
+#include "../test_helpers/scoped_env.h"
+#include "core/update_queue.h"
+#include "printer_state.h"
+
+#include <atomic>
+#include <chrono>
+#include <thread>
+
+#include "../catch_amalgamated.hpp"
+
+using namespace helix;
+
+// Test Fixtures
+
+namespace {
+
+/// The metascan cooldown's time. The fixture gives the file API a clock that
+/// reads it, so a case moves the clock instead of waiting out the cooldown.
+std::chrono::steady_clock::time_point metascan_now;
+constexpr auto kMetascanCooldown = std::chrono::minutes(10);
+constexpr auto kSecond = std::chrono::seconds(1);
+
+} // namespace
+
+/**
+ * @brief Test fixture for MoonrakerAPI metadata operations
+ */
+class MetadataAPITestFixture : public LVGLTestFixture {
+  public:
+    MetadataAPITestFixture() : mock_client(MoonrakerClientMock::PrinterType::VORON_24) {
+        // Initialize printer state
+        state.init_subjects(false);
+
+        // Connect mock client
+        mock_client.connect("ws://mock/websocket", []() {}, []() {});
+
+        // Run discovery
+        mock_client.discover_printer([]() {});
+
+        // Create API
+        api = std::make_unique<MoonrakerAPI>(mock_client, state);
+        api->files().set_metascan_clock([] { return metascan_now; });
+        metascan_now = std::chrono::steady_clock::time_point{} + std::chrono::hours(1);
+    }
+
+    ~MetadataAPITestFixture() {
+        // Drain while `state` is still alive — discover_printer() in the ctor
+        // leaves PrinterCapabilitiesState's deferred setters queued (#1166).
+        helix::ui::UpdateQueue::instance().drain_until_empty();
+
+        mock_client.stop_temperature_simulation();
+        mock_client.disconnect();
+        api.reset();
+    }
+
+    MoonrakerClientMock mock_client;
+    PrinterState state;
+    std::unique_ptr<MoonrakerAPI> api;
+};
+
+// The metascan single-flight gate: the print-select panel re-triggers metascan
+// on every metadata miss (list refresh, detail view, activation retry) and
+// Moonraker queues each duplicate server-side, so a host that parses slowly
+// (QIDI .gcode.3mf on a small board) accrues a backlog that starves the UI's
+// own requests. These cases pin the two guards through what reaches the mock:
+// a scan in flight is one whose answer the mock holds, and the cooldown runs
+// on the fixture's clock.
+namespace {
+
+/// How a scan's caller was answered.
+struct ScanAnswer {
+    bool success = false;
+    bool error = false;
+    std::string error_type;
+};
+
+/// Scan @p file, recording in @p answer how its caller is answered. The record
+/// belongs to the caller, so it also holds the answer of a scan the mock held.
+void scan(MetadataAPITestFixture& f, const std::string& file, ScanAnswer& answer) {
+    f.api->files().metascan_file(
+        file, [&](const FileMetadata&) { answer.success = true; },
+        [&](const MoonrakerError& e) {
+            answer.error = true;
+            answer.error_type = e.get_type_string();
+        });
+}
+
+/// A call the gate answers itself: NOT_READY, and no scan sent for the file.
+/// @p sent is how many scans of it the mock has been given so far.
+void require_suppressed(MetadataAPITestFixture& f, const std::string& file, int sent) {
+    ScanAnswer answer;
+    scan(f, file, answer);
+    REQUIRE(answer.error);
+    REQUIRE_FALSE(answer.success);
+    CHECK(answer.error_type == "NOT_READY");
+    REQUIRE(f.mock_client.call_count("server.files.metascan") == sent);
+}
+
+/// A scan the mock answers with metadata at once; @p sent counts as above.
+void require_scanned(MetadataAPITestFixture& f, const std::string& file, int sent) {
+    ScanAnswer answer;
+    scan(f, file, answer);
+    REQUIRE(answer.success);
+    REQUIRE_FALSE(answer.error);
+    REQUIRE(f.mock_client.call_count("server.files.metascan") == sent);
+}
+
+} // namespace
+
+TEST_CASE_METHOD(MetadataAPITestFixture,
+                 "A file already asked for is not scanned again until the cooldown ends",
+                 "[metadata][api][metascan]") {
+    // A scan in flight: the mock holds its answer.
+    mock_client.defer_next("server.files.metascan");
+    ScanAnswer first;
+    scan(*this, "dup.gcode", first);
+    REQUIRE_FALSE(first.success);
+    REQUIRE_FALSE(first.error);
+    REQUIRE(mock_client.call_count("server.files.metascan") == 1);
+
+    // Nothing sent, but the caller is still answered: the panel's error path
+    // runs its gcode-extraction fallback, so a suppressed call must not leave
+    // the card waiting on a callback that never comes.
+    require_suppressed(*this, "dup.gcode", 1);
+
+    // The held scan answers, and from then on the cooldown holds the next call off.
+    mock_client.fire_deferred("server.files.metascan");
+    REQUIRE(first.success);
+    REQUIRE_FALSE(first.error);
+    require_suppressed(*this, "dup.gcode", 1);
+    metascan_now += kMetascanCooldown - kSecond;
+    require_suppressed(*this, "dup.gcode", 1);
+
+    metascan_now += 2 * kSecond;
+    require_scanned(*this, "dup.gcode", 2);
+}
+
+TEST_CASE_METHOD(MetadataAPITestFixture,
+                 "metascan_file connection failure stays retryable - no cooldown",
+                 "[metadata][api][metascan]") {
+    // A metascan attempted while the link is down fails without reaching
+    // Moonraker (the client refuses the send and reports CONNECTION_LOST).
+    // Arming the cooldown here would suppress real scans for the whole TTL
+    // after the link returns, so the gate must clear in-flight only.
+    mock_client.disconnect();
+
+    ScanAnswer failed;
+    scan(*this, "offline.gcode", failed);
+    REQUIRE(failed.error);
+    REQUIRE_FALSE(failed.success);
+    CHECK(failed.error_type == "CONNECTION_LOST");
+
+    // Link returns: the same file scans at once, which it could not with the
+    // failed attempt still in flight or under a cooldown.
+    mock_client.connect("ws://mock/websocket", []() {}, []() {});
+    ScanAnswer scanned;
+    scan(*this, "offline.gcode", scanned);
+    REQUIRE(scanned.success);
+    REQUIRE_FALSE(scanned.error);
+    REQUIRE(mock_client.last_send_method() == "server.files.metascan");
+}
+
+TEST_CASE_METHOD(MetadataAPITestFixture, "metascan_file error completion also arms the cooldown",
+                 "[metadata][api][metascan]") {
+    // HELIX_MOCK_METADATA_404 makes the mock fail every metascan with
+    // file-not-found - the shape of a vendor fork whose parser cannot read
+    // the file at all. ScopedEnv restores the variable even when a REQUIRE
+    // between the set and the unset throws.
+    ScopedEnv mock_404("HELIX_MOCK_METADATA_404", "1");
+    ScanAnswer failed;
+    scan(*this, "unparsable.gcode", failed);
+    REQUIRE(failed.error);
+    REQUIRE_FALSE(failed.success);
+
+    // A failed scan arms the same cooldown: within it nothing is sent again.
+    ScopedEnv mock_404_off("HELIX_MOCK_METADATA_404", nullptr);
+    metascan_now += kMetascanCooldown - kSecond;
+    require_suppressed(*this, "unparsable.gcode", 1);
+
+    // The toggle must be live per request: unset, the same file now scans
+    // cleanly. A cached read would latch the first evaluation for the whole
+    // process and this success would arrive as an error instead.
+    metascan_now += 2 * kSecond;
+    require_scanned(*this, "unparsable.gcode", 2);
+
+    // That scan armed the cooldown again.
+    require_suppressed(*this, "unparsable.gcode", 2);
+}
+
+namespace {
+/// Exposes the protected metadata parser.
+class MetadataParseProbe : public MoonrakerFileAPI {
+  public:
+    using MoonrakerFileAPI::MoonrakerFileAPI;
+    using MoonrakerFileAPI::parse_file_list;
+    using MoonrakerFileAPI::parse_file_metadata;
+};
+} // namespace
+
+TEST_CASE_METHOD(MetadataAPITestFixture,
+                 "Metadata carries the slicer's nozzle diameter, one or a list",
+                 "[metadata][api][plugin_fitcheck]") {
+    MetadataParseProbe probe(mock_client);
+    json response;
+    response["result"] = {{"filename", "part.gcode"}, {"nozzle_diameter", 0.6}};
+    CHECK(probe.parse_file_metadata(response).nozzle_diameter == Catch::Approx(0.6));
+
+    // A file that states none reads as 0, the fit check's "unknown".
+    response["result"].erase("nozzle_diameter");
+    CHECK(probe.parse_file_metadata(response).nozzle_diameter == 0.0);
+
+    // A fork also sends the list and each nozzle's flow type.
+    response["result"] = {
+        {"filename", "part.gcode"},
+        {"nozzle_diameter", 0.2},
+        {"nozzle_diameter_list", json::array({0.2, 0.4, "0.4", 0.6})},
+        {"filament_volume_type", json::array({"standard", "high_flow", nullptr, "Standard"})}};
+    FileMetadata m = probe.parse_file_metadata(response);
+    CHECK(m.nozzle_diameter_list == std::vector<double>{0.2, 0.4, 0.4, 0.6});
+    CHECK(m.filament_volume_types ==
+          std::vector<std::string>{"standard", "high_flow", "", "Standard"});
+
+    // One entry that is not a positive number discards the list: the fit check
+    // compares every diameter it holds.
+    response["result"] = {{"filename", "part.gcode"},
+                          {"nozzle_diameter_list", json::array({0.4, "x"})}};
+    m = probe.parse_file_metadata(response);
+    CHECK(m.nozzle_diameter_list.empty());
+    CHECK(m.filament_volume_types.empty());
+}
+
+TEST_CASE_METHOD(MetadataAPITestFixture,
+                 "A Cura file's spool weights are not read as filament used",
+                 "[metadata][api][weights][2208]") {
+    MetadataParseProbe probe(mock_client);
+    json response;
+    response["result"] = {{"filename", "bracket.gcode"},
+                          {"slicer", "Cura"},
+                          {"filament_total", 4200.0},
+                          {"filament_weight_total", 4000.0},
+                          {"filament_weights", json::array({1000.0, 1000.0, 1000.0, 1000.0})}};
+    FileMetadata m = probe.parse_file_metadata(response);
+    CHECK(m.slicer == "Cura");
+    CHECK(m.filament_weights.empty());
+    // Unstated, so the weight comes from the length at the material's density.
+    CHECK(m.filament_weight_total == 0.0);
+    CHECK(m.filament_total == Catch::Approx(4200.0));
+
+    // A file that states what each extruder used keeps it.
+    response["result"]["slicer"] = "OrcaSlicer";
+    m = probe.parse_file_metadata(response);
+    REQUIRE(m.filament_weights.size() == 4);
+    CHECK(m.filament_weight_total == Catch::Approx(4000.0));
+}
+
+namespace {
+// Read a registered subject's current int value by name. Fails the calling
+// test immediately if the subject isn't registered — a missing subject and a
+// subject stuck at its default both need to be distinguishable failures.
+int subject_int_value(const char* name) {
+    lv_subject_t* s = lv_xml_get_subject(nullptr, name);
+    REQUIRE(s != nullptr);
+    return lv_subject_get_int(s);
+}
+} // namespace
+
+TEST_CASE("PrintSelectUsbSource follows the drive and Moonraker's USB access", "[usb][symlink]") {
+    // The subjects are what print_select_panel.xml binds the source selector to.
+    helix::ui::PrintSelectUsbSource::init_subjects();
+    helix::ui::PrintSelectUsbSource usb_source;
+    REQUIRE_FALSE(usb_source.moonraker_has_usb_access());
+
+    int changes = 0;
+    FileSource last_source = FileSource::PRINTER;
+    usb_source.set_on_source_changed([&](FileSource source) {
+        ++changes;
+        last_source = source;
+    });
+
+    // The subjects are process-wide, so each value is read after a write that changes it.
+    usb_source.on_drive_inserted();
+    REQUIRE(subject_int_value("print_source_usb_present") == 1);
+    usb_source.set_usb_manager(nullptr);
+    REQUIRE(subject_int_value("print_source_usb_present") == 0);
+    usb_source.on_drive_inserted();
+    REQUIRE(subject_int_value("print_source_usb_present") == 1);
+    usb_source.on_drive_removed();
+    REQUIRE(subject_int_value("print_source_usb_present") == 0);
+    CHECK(changes == 0); // already on PRINTER, so nothing to switch away from
+
+    // Pulling the drive while its files are shown goes back to the printer's.
+    usb_source.on_drive_inserted();
+    usb_source.select_usb_source();
+    REQUIRE(usb_source.is_usb_active());
+    usb_source.on_drive_removed();
+    REQUIRE_FALSE(usb_source.is_usb_active());
+    CHECK(changes == 2);
+    CHECK(last_source == FileSource::PRINTER);
+
+    // So does Moonraker turning out to see the drive itself.
+    usb_source.set_moonraker_has_usb_access(false);
+    REQUIRE(subject_int_value("print_source_moonraker_usb_access") == 0);
+    usb_source.on_drive_inserted();
+    usb_source.select_usb_source();
+    REQUIRE(usb_source.is_usb_active());
+    usb_source.set_moonraker_has_usb_access(true);
+    REQUIRE(usb_source.moonraker_has_usb_access());
+    REQUIRE(subject_int_value("print_source_moonraker_usb_access") == 1);
+    REQUIRE(usb_source.get_current_source() == FileSource::PRINTER);
+    CHECK(changes == 4);
+    CHECK(last_source == FileSource::PRINTER);
+
+    usb_source.set_moonraker_has_usb_access(false);
+    REQUIRE_FALSE(usb_source.moonraker_has_usb_access());
+    REQUIRE(subject_int_value("print_source_moonraker_usb_access") == 0);
+}

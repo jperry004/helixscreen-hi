@@ -1,0 +1,591 @@
+// Copyright (C) 2025-2026 356C LLC
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+/**
+ * @file test_printer_switch_flow.cpp
+ * @brief PrinterSwitchFlow on its own, with recording restart hooks.
+ *
+ * The desktop's Application-level cases live in
+ * tests/unit/application/test_application_printer_switch.cpp. These cover what the flow adds
+ * for a user's pick: nothing happens for the active printer, and a printer that is printing
+ * is only left after the user confirms. The switch card on the top layer covers every restart
+ * until the new printer connects.
+ */
+
+#include "ui_modal.h"
+#include "ui_spinner.h"
+
+#include "../test_fixtures.h"
+#include "../test_helpers/config_test_access.h"
+#include "../test_helpers/print_state_test_drivers.h"
+#include "../test_helpers/printer_cache_registry_test_access.h"
+#include "../test_helpers/xml_stand_in_subject.h"
+#include "app_globals.h"
+#include "async_lifetime_guard.h"
+#include "boot_crash_guard.h"
+#include "config.h"
+#include "connection_state.h"
+#include "core/subject.h"
+#include "core/update_queue.h"
+#include "platform_capabilities.h"
+#include "printer_cache_registry.h"
+#include "printer_network_state.h"
+#include "printer_retarget.h"
+#include "printer_state.h"
+#include "printer_switch_flow.h"
+#include "system/usage_actions.h"
+
+#include <algorithm>
+#include <lvgl.h>
+#include <string>
+#include <vector>
+
+#include "../catch_amalgamated.hpp"
+#include "hv/json.hpp"
+
+using helix::PrintJobState;
+using helix::ui::UpdateQueue;
+
+namespace helix {
+class PrinterSwitchFlowTestAccess {
+  public:
+    static lv_timer_t* connect_timeout(PrinterSwitchFlow& flow) {
+        return flow.m_connect_timeout.get();
+    }
+};
+} // namespace helix
+
+namespace {
+
+/// The switch cards on the top layer that are still showing; one being deleted is hidden.
+std::vector<lv_obj_t*> visible_switch_cards() {
+    std::vector<lv_obj_t*> cards;
+    lv_obj_t* top = lv_layer_top();
+    for (uint32_t i = 0; i < lv_obj_get_child_count(top); ++i) {
+        lv_obj_t* child = lv_obj_get_child(top, static_cast<int32_t>(i));
+        const char* name = lv_obj_get_name(child);
+        if (name && std::string(name) == "printer_switch_interstitial" &&
+            !lv_obj_is_hidden(child)) {
+            cards.push_back(child);
+        }
+    }
+    return cards;
+}
+
+/// "title / phase" of the one card showing, "none" without one, "several" with more.
+std::string switch_card() {
+    const auto cards = visible_switch_cards();
+    if (cards.empty()) {
+        return "none";
+    }
+    if (cards.size() > 1) {
+        return "several";
+    }
+    auto text = [&](const char* name) {
+        lv_obj_t* label = lv_obj_find_by_name(cards.front(), name);
+        return std::string(label ? lv_label_get_text(label) : "?");
+    };
+    return text("switch_interstitial_title") + " / " + text("switch_interstitial_phase");
+}
+
+constexpr const char* kAddedKey = "0123456789abcdef0123456789abcdef";
+constexpr const char* kOtherKey = "ffffffffffffffffffffffffffffffff";
+
+class SwitchFlowFixture : public XMLTestFixture {
+  public:
+    SwitchFlowFixture()
+        : flow_(cfg_, async_,
+                {[this] {
+                     events_.push_back("teardown");
+                     active_at_teardown_ = cfg_->get_active_printer_id();
+                     card_at_teardown_ = switch_card();
+                     locality_at_teardown_ = get_printer_state().moonraker_locality();
+                     flushes_at_teardown_ = s_flushes;
+                 },
+                 [this] {
+                     events_.push_back("rebuild");
+                     card_at_rebuild_ = switch_card();
+                     if (on_rebuild_) {
+                         on_rebuild_();
+                     }
+                     return rebuild_connects_;
+                 },
+                 [this] { events_.push_back("home"); }}) {
+        helix::ui::modal_init_subjects();
+        REQUIRE(register_component("modal_dialog"));
+        ui_spinner_init();
+        REQUIRE(register_component("printer_switch_interstitial"));
+
+        cfg_ = helix::Config::get_instance();
+        saved_data_ = helix::ConfigTestAccess::data(*cfg_);
+        saved_active_ = helix::ConfigTestAccess::active_printer_id(*cfg_);
+        nlohmann::json data;
+        data["config_version"] = 3;
+        data["active_printer_id"] = "alpha";
+        data["printers"]["alpha"]["printer_name"] = "Alpha";
+        data["printers"]["beta"]["printer_name"] = "Beta";
+        helix::ConfigTestAccess::data(*cfg_) = data;
+        helix::ConfigTestAccess::active_printer_id(*cfg_) = "alpha";
+
+        saved_read_only_ = helix::ConfigTestAccess::read_only_mode(*cfg_);
+        helix::ConfigTestAccess::read_only_mode(*cfg_) = false;
+        flow_.set_connected_printer_id("alpha");
+
+        get_printer_state().init_subjects(false);
+        set_job(PrintJobState::STANDBY);
+        set_connection(helix::ConnectionState::CONNECTED);
+    }
+
+    ~SwitchFlowFixture() override {
+        set_wizard_active(false);
+        while (lv_obj_t* top = Modal::get_top()) {
+            Modal::hide(top);
+            UpdateQueue::instance().drain();
+        }
+        UpdateQueue::instance().drain();
+        set_job(PrintJobState::STANDBY);
+        helix::ConfigTestAccess::data(*cfg_) = saved_data_;
+        helix::ConfigTestAccess::active_printer_id(*cfg_) = saved_active_;
+        helix::ConfigTestAccess::read_only_mode(*cfg_) = saved_read_only_;
+    }
+
+    static void set_job(PrintJobState state) {
+        helix::test::set_wire_state(get_printer_state(), state);
+        UpdateQueue::instance().drain();
+    }
+
+    static void set_connection(helix::ConnectionState state) {
+        get_printer_state().network_state().set_printer_connection_state_internal(
+            static_cast<int>(state), "");
+    }
+
+    static void click(lv_obj_t* dialog, const char* name) {
+        lv_obj_t* btn = lv_obj_find_by_name(dialog, name);
+        REQUIRE(btn != nullptr);
+        lv_obj_send_event(btn, LV_EVENT_CLICKED, nullptr);
+        UpdateQueue::instance().drain();
+        UpdateQueue::instance().drain();
+        lv_timer_handler();
+    }
+
+    long teardowns() const {
+        return std::count(events_.begin(), events_.end(), "teardown");
+    }
+
+    helix::Config* cfg_ = nullptr;
+    helix::AsyncLifetimeGuard async_;
+    std::vector<std::string> events_;
+    std::string active_at_teardown_;
+    std::string card_at_teardown_;
+    helix::MoonrakerLocality locality_at_teardown_ = helix::MoonrakerLocality::Remote;
+    int flushes_at_teardown_ = 0;
+    static inline int s_flushes = 0;
+    std::string card_at_rebuild_;
+    helix::SharedCallback<void()> on_rebuild_;
+    bool rebuild_connects_ = true;
+    helix::PrinterSwitchFlow flow_;
+
+  private:
+    nlohmann::json saved_data_;
+    std::string saved_active_;
+    bool saved_read_only_ = false;
+    helix::ScopedPrinterCacheRegistry scoped_registry_;
+};
+
+const std::vector<std::string> kFullRestart = {"teardown", "rebuild", "home"};
+
+} // namespace
+
+TEST_CASE_METHOD(SwitchFlowFixture,
+                 "Switch flow: a switch to another printer counts; a reconnect does not",
+                 "[multi-printer][switch_flow][feature_actions]") {
+    using helix::usage::Action;
+    const uint32_t before = helix::usage::pending(Action::PrinterSwitched);
+    set_connection(helix::ConnectionState::DISCONNECTED);
+    REQUIRE(flow_.request_switch("alpha"));
+    CHECK(helix::usage::pending(Action::PrinterSwitched) == before);
+    flow_.request_switch("beta");
+    REQUIRE(cfg_->get_active_printer_id() == "beta");
+    CHECK(helix::usage::pending(Action::PrinterSwitched) == before + 1);
+}
+
+TEST_CASE_METHOD(SwitchFlowFixture,
+                 "Switch flow: picking the active printer while held or disconnected connects it",
+                 "[multi-printer][switch_flow]") {
+    const auto state =
+        GENERATE(helix::ConnectionState::DISCONNECTED, helix::ConnectionState::FAILED);
+    set_connection(state);
+    // A job the disconnected printer last reported does not make the pick ask.
+    set_job(PrintJobState::PRINTING);
+    cfg_->set<bool>(helix::kBootConnectHoldKey, true);
+
+    CHECK(flow_.request_switch("alpha"));
+
+    CHECK(Modal::get_top() == nullptr);
+    CHECK(events_ == kFullRestart);
+    CHECK(cfg_->get_active_printer_id() == "alpha");
+    CHECK(flow_.connected_printer_id() == "alpha");
+    CHECK_FALSE(cfg_->get<bool>(helix::kBootConnectHoldKey, true));
+}
+
+TEST_CASE_METHOD(SwitchFlowFixture, "Switch flow: a switch whose save fails changes nothing",
+                 "[multi-printer][switch_flow]") {
+    cfg_->set<bool>(helix::kBootConnectHoldKey, true);
+    cfg_->set<std::string>(helix::kSwitchPreviousPrinterKey, "gamma");
+    cfg_->set<int>(helix::kBootCrashStreakKey, 2);
+    helix::ConfigTestAccess::read_only_mode(*cfg_) = true;
+
+    CHECK_FALSE(flow_.request_switch("beta"));
+
+    CHECK(cfg_->get_active_printer_id() == "alpha");
+    CHECK(flow_.connected_printer_id() == "alpha");
+    CHECK(cfg_->get<bool>(helix::kBootConnectHoldKey, false));
+    CHECK(cfg_->get<std::string>(helix::kSwitchPreviousPrinterKey, "") == "gamma");
+    CHECK(cfg_->get<int>(helix::kBootCrashStreakKey, -1) == 2);
+    CHECK(events_.empty());
+}
+
+TEST_CASE_METHOD(SwitchFlowFixture,
+                 "Switch flow: deleting the connected printer switches without asking",
+                 "[multi-printer][switch_flow]") {
+    // The Printers list already confirmed the removal, so a running print does not ask again.
+    const PrintJobState job = GENERATE(PrintJobState::STANDBY, PrintJobState::PRINTING);
+    set_job(job);
+    // Config::remove_printer() moves the active id to the remaining printer before the list
+    // asks for a switch to that same id.
+    cfg_->remove_printer("alpha");
+    REQUIRE(cfg_->get_active_printer_id() == "beta");
+
+    flow_.request_switch("beta");
+
+    CHECK(Modal::get_top() == nullptr);
+    CHECK(events_ == kFullRestart);
+    CHECK(flow_.connected_printer_id() == "beta");
+}
+
+TEST_CASE_METHOD(SwitchFlowFixture, "Switch flow: adding a new address creates it and switches",
+                 "[multi-printer][switch_flow][api-key]") {
+    cfg_->set<std::string>("/printers/alpha/moonraker_api_key", kOtherKey);
+    CHECK(flow_.add_printer("10.0.0.9", 7125, std::string(" ") + kAddedKey));
+
+    const std::string id = cfg_->get_active_printer_id();
+    CHECK(id != "alpha");
+    CHECK(id != "beta");
+    CHECK(cfg_->get<std::string>("/printers/" + id + "/moonraker_host") == "10.0.0.9");
+    CHECK(cfg_->get<int>("/printers/" + id + "/moonraker_port") == 7125);
+    // The key entered with the address is the new printer's, and the old printer keeps its own.
+    CHECK(helix::active_printer_credential().api_key == kAddedKey);
+    CHECK(cfg_->get<std::string>("/printers/alpha/moonraker_api_key") == kOtherKey);
+    CHECK(events_ == kFullRestart);
+    CHECK(flow_.connected_printer_id() == id);
+}
+
+TEST_CASE_METHOD(SwitchFlowFixture, "Switch flow: adding a known address switches to that printer",
+                 "[multi-printer][switch_flow][api-key]") {
+    nlohmann::json& data = helix::ConfigTestAccess::data(*cfg_);
+    data["printers"]["beta"]["moonraker_host"] = "10.0.0.2";
+    data["printers"]["beta"]["moonraker_port"] = 7125;
+    data["printers"]["beta"]["moonraker_api_key"] = kOtherKey;
+
+    SECTION("an entered key replaces the printer's key") {
+        CHECK(flow_.add_printer("10.0.0.2", 7125, kAddedKey));
+        CHECK(helix::active_printer_credential().api_key == kAddedKey);
+    }
+    SECTION("a blank key leaves the printer's key alone") {
+        CHECK(flow_.add_printer("10.0.0.2", 7125));
+        CHECK(helix::active_printer_credential().api_key == kOtherKey);
+    }
+    CHECK(cfg_->get_printer_ids().size() == 2);
+    CHECK(cfg_->get_active_printer_id() == "beta");
+    CHECK(events_ == kFullRestart);
+}
+
+TEST_CASE_METHOD(SwitchFlowFixture,
+                 "Switch flow: cancelling the add-printer wizard puts back the fallback and crash "
+                 "run",
+                 "[multi-printer][switch_flow]") {
+    cfg_->set<bool>(helix::kBootConnectHoldKey, true);
+    cfg_->set<std::string>(helix::kSwitchPreviousPrinterKey, "beta");
+    cfg_->set<int>(helix::kBootCrashStreakKey, 2);
+    flow_.add_printer_via_wizard();
+    set_wizard_cancel_callback(nullptr);
+    REQUIRE(cfg_->get_active_printer_id() != "alpha");
+
+    flow_.cancel_add_printer_wizard();
+
+    CHECK(cfg_->get_active_printer_id() == "alpha");
+    CHECK_FALSE(cfg_->get<bool>(helix::kBootConnectHoldKey, true));
+    CHECK(cfg_->get<std::string>(helix::kSwitchPreviousPrinterKey, "") == "beta");
+    CHECK(cfg_->get<int>(helix::kBootCrashStreakKey, -1) == 2);
+}
+
+TEST_CASE_METHOD(SwitchFlowFixture,
+                 "Switch flow: a cancel after the add-printer wizard ended restores nothing",
+                 "[multi-printer][switch_flow]") {
+    cfg_->set<std::string>(helix::kSwitchPreviousPrinterKey, "beta");
+    cfg_->set<int>(helix::kBootCrashStreakKey, 2);
+    flow_.add_printer_via_wizard();
+    set_wizard_cancel_callback(nullptr);
+    const std::string added = cfg_->get_active_printer_id();
+    REQUIRE(added != "alpha");
+
+    std::string expected_active;
+    SECTION("the wizard completed") {
+        flow_.clear_wizard_previous_printer_id();
+        expected_active = added;
+    }
+    SECTION("a switch left the wizard") {
+        REQUIRE(flow_.request_switch("beta"));
+        expected_active = "beta";
+    }
+    const std::string previous = cfg_->get<std::string>(helix::kSwitchPreviousPrinterKey, "");
+    const int streak = cfg_->get<int>(helix::kBootCrashStreakKey, -1);
+
+    flow_.cancel_add_printer_wizard();
+    lv_timer_handler();
+
+    CHECK(cfg_->get_active_printer_id() == expected_active);
+    CHECK(cfg_->get<std::string>(helix::kSwitchPreviousPrinterKey, "") == previous);
+    CHECK(cfg_->get<int>(helix::kBootCrashStreakKey, -1) == streak);
+}
+
+TEST_CASE_METHOD(SwitchFlowFixture,
+                 "Switch flow: a wizard start whose save fails keeps the boot-crash record",
+                 "[multi-printer][switch_flow]") {
+    cfg_->set<bool>(helix::kBootConnectHoldKey, true);
+    cfg_->set<std::string>(helix::kSwitchPreviousPrinterKey, "gamma");
+    cfg_->set<int>(helix::kBootCrashStreakKey, 2);
+    helix::ConfigTestAccess::read_only_mode(*cfg_) = true;
+
+    flow_.add_printer_via_wizard();
+
+    CHECK(cfg_->get_active_printer_id() == "alpha");
+    CHECK(cfg_->get_printer_ids().size() == 2);
+    CHECK(cfg_->get<bool>(helix::kBootConnectHoldKey, false));
+    CHECK(cfg_->get<std::string>(helix::kSwitchPreviousPrinterKey, "") == "gamma");
+    CHECK(cfg_->get<int>(helix::kBootCrashStreakKey, -1) == 2);
+    CHECK(flow_.wizard_previous_printer_id().empty());
+    CHECK(events_.empty());
+}
+
+TEST_CASE_METHOD(SwitchFlowFixture,
+                 "Switch flow: the switch card covers the restart until the printer connects",
+                 "[multi-printer][switch_flow][switch_interstitial]") {
+    REQUIRE(switch_card() == "none");
+
+    REQUIRE(flow_.request_switch("beta"));
+
+    CHECK(card_at_teardown_ == "Switching to Beta / Loading...");
+    CHECK(card_at_rebuild_ == "Switching to Beta / Loading...");
+    CHECK(switch_card() == "Switching to Beta / Connecting...");
+
+    // The previous printer's CONNECTED, still in the subject when the wait starts, is not
+    // the new printer connecting.
+    UpdateQueue::instance().drain();
+    CHECK(switch_card() == "Switching to Beta / Connecting...");
+    set_connection(helix::ConnectionState::CONNECTING);
+    UpdateQueue::instance().drain();
+    CHECK(switch_card() == "Switching to Beta / Connecting...");
+
+    set_connection(helix::ConnectionState::CONNECTED);
+    UpdateQueue::instance().drain();
+    CHECK(switch_card() == "none");
+    CHECK(helix::PrinterSwitchFlowTestAccess::connect_timeout(flow_) == nullptr);
+}
+
+TEST_CASE_METHOD(SwitchFlowFixture, "Switch flow: repeated switches leave no switch cards behind",
+                 "[multi-printer][switch_flow][switch_interstitial]") {
+    lv_timer_handler();
+    const uint32_t before = lv_obj_get_child_count(lv_layer_top());
+
+    for (int i = 0; i < 3; ++i) {
+        REQUIRE(flow_.request_switch("beta"));
+        // A second switch while the first is still connecting replaces its card.
+        REQUIRE(flow_.request_switch("alpha"));
+        CHECK(switch_card() == "Switching to Alpha / Connecting...");
+        set_connection(helix::ConnectionState::CONNECTING);
+        UpdateQueue::instance().drain();
+        set_connection(helix::ConnectionState::CONNECTED);
+        UpdateQueue::instance().drain();
+        CHECK(switch_card() == "none");
+    }
+    lv_timer_handler();
+    lv_timer_handler();
+
+    CHECK(lv_obj_get_child_count(lv_layer_top()) == before);
+}
+
+TEST_CASE_METHOD(SwitchFlowFixture,
+                 "Switch flow: the add-printer wizard takes over from the switch card",
+                 "[multi-printer][switch_flow][switch_interstitial]") {
+    on_rebuild_ = [] { set_wizard_active(true); };
+
+    flow_.add_printer_via_wizard();
+    set_wizard_cancel_callback(nullptr);
+
+    CHECK(card_at_teardown_ == "Adding printer / Loading...");
+    CHECK(card_at_rebuild_ == "Adding printer / Loading...");
+    CHECK(switch_card() == "none");
+}
+
+TEST_CASE_METHOD(SwitchFlowFixture,
+                 "Switch flow: cancelling the add-printer wizard covers the restart back",
+                 "[multi-printer][switch_flow][switch_interstitial]") {
+    flow_.add_printer_via_wizard();
+    set_wizard_cancel_callback(nullptr);
+    set_connection(helix::ConnectionState::CONNECTING);
+    set_connection(helix::ConnectionState::CONNECTED);
+    UpdateQueue::instance().drain();
+    REQUIRE(switch_card() == "none");
+
+    flow_.cancel_add_printer_wizard();
+    lv_timer_handler();
+
+    CHECK(card_at_teardown_ == "Switching to Alpha / Loading...");
+    CHECK(switch_card() == "Switching to Alpha / Connecting...");
+}
+
+TEST_CASE_METHOD(SwitchFlowFixture,
+                 "Switch flow: a rebuild that never starts connecting drops the switch card",
+                 "[multi-printer][switch_flow][switch_interstitial]") {
+    rebuild_connects_ = false;
+
+    REQUIRE(flow_.request_switch("beta"));
+
+    CHECK(card_at_rebuild_ == "Switching to Beta / Loading...");
+    CHECK(switch_card() == "none");
+    CHECK(helix::PrinterSwitchFlowTestAccess::connect_timeout(flow_) == nullptr);
+}
+
+TEST_CASE_METHOD(SwitchFlowFixture,
+                 "Switch flow: leaving a printer drops the connection's locality verdict",
+                 "[multi-printer][switch_flow]") {
+    auto remote_verdict = [] {
+        get_printer_state().set_moonraker_is_remote(true);
+        UpdateQueue::instance().drain();
+        REQUIRE(get_printer_state().moonraker_locality() == helix::MoonrakerLocality::Remote);
+    };
+
+    SECTION("switching") {
+        remote_verdict();
+        flow_.request_switch("beta");
+    }
+    SECTION("adding through the wizard") {
+        remote_verdict();
+        flow_.add_printer_via_wizard();
+        set_wizard_cancel_callback(nullptr);
+    }
+    SECTION("cancelling the wizard") {
+        flow_.add_printer_via_wizard();
+        set_wizard_cancel_callback(nullptr);
+        remote_verdict();
+        flow_.cancel_add_printer_wizard();
+        lv_timer_handler();
+    }
+
+    // Read at the teardown: the rebuild after it can reconnect and settle a new verdict.
+    CHECK(locality_at_teardown_ == helix::MoonrakerLocality::Unknown);
+}
+
+// Panel code drains the UpdateQueue from its own methods; a teardown run by that drain frees
+// the panel still on the stack under it.
+TEST_CASE_METHOD(SwitchFlowFixture,
+                 "Switch flow: every restart asked for in a drain waits for the next tick",
+                 "[multi-printer][switch_flow][lifecycle]") {
+    enum class Entry { PICK, PICK_IN_NESTED_DRAIN, WIZARD_ADD, WIZARD_CANCEL, CONFIRM };
+    const auto entry = GENERATE(Entry::PICK, Entry::PICK_IN_NESTED_DRAIN, Entry::WIZARD_ADD,
+                                Entry::WIZARD_CANCEL, Entry::CONFIRM);
+    CAPTURE(static_cast<int>(entry));
+
+    lv_obj_t* confirm = nullptr;
+    if (entry == Entry::WIZARD_CANCEL) {
+        flow_.add_printer_via_wizard();
+        set_wizard_cancel_callback(nullptr);
+    } else if (entry == Entry::CONFIRM) {
+        set_job(PrintJobState::PRINTING);
+        flow_.request_switch("beta");
+        confirm = Modal::get_top();
+        REQUIRE(confirm != nullptr);
+    }
+    const long before = teardowns();
+    const std::string active_before = cfg_->get_active_printer_id();
+    long inside_nested_drain = before;
+
+    switch (entry) {
+    case Entry::PICK:
+        helix::ui::queue_update("test::request_switch", [this] { flow_.request_switch("beta"); });
+        break;
+    case Entry::PICK_IN_NESTED_DRAIN:
+        helix::ui::queue_update("test::populate_page", [this, &inside_nested_drain] {
+            helix::ui::queue_update("test::request_switch",
+                                    [this] { flow_.request_switch("beta"); });
+            UpdateQueue::instance().drain();
+            inside_nested_drain = teardowns();
+        });
+        break;
+    case Entry::WIZARD_ADD:
+        helix::ui::queue_update("test::add_printer_via_wizard",
+                                [this] { flow_.add_printer_via_wizard(); });
+        break;
+    case Entry::WIZARD_CANCEL:
+        helix::ui::queue_update("test::cancel_add_printer_wizard",
+                                [this] { flow_.cancel_add_printer_wizard(); });
+        break;
+    case Entry::CONFIRM: {
+        lv_obj_t* btn = lv_obj_find_by_name(confirm, "btn_primary");
+        REQUIRE(btn != nullptr);
+        lv_obj_send_event(btn, LV_EVENT_CLICKED, nullptr);
+        break;
+    }
+    }
+    UpdateQueue::instance().drain();
+    UpdateQueue::instance().drain();
+    CHECK(inside_nested_drain == before);
+    CHECK(teardowns() == before);
+
+    lv_timer_handler();
+    set_wizard_cancel_callback(nullptr);
+
+    CHECK(teardowns() == before + 1);
+    if (entry == Entry::WIZARD_ADD) {
+        CHECK(cfg_->get_active_printer_id() != "alpha");
+    } else if (entry == Entry::WIZARD_CANCEL) {
+        CHECK(active_before != "alpha");
+        CHECK(cfg_->get_active_printer_id() == "alpha");
+    } else {
+        CHECK(cfg_->get_active_printer_id() == "beta");
+    }
+}
+
+TEST_CASE_METHOD(SwitchFlowFixture,
+                 "Switch flow: a pick made in place drops the one waiting for the tick",
+                 "[multi-printer][switch_flow][lifecycle]") {
+    cfg_->add_printer("gamma", nlohmann::json{{"printer_name", "Gamma"}});
+    helix::ui::queue_update("test::pick_beta", [this] { flow_.request_switch("beta"); });
+    UpdateQueue::instance().drain();
+
+    REQUIRE(flow_.request_switch("gamma"));
+    lv_timer_handler();
+
+    CHECK(teardowns() == 1);
+    CHECK(cfg_->get_active_printer_id() == "gamma");
+}
+
+TEST_CASE_METHOD(SwitchFlowFixture,
+                 "Switch flow: a wizard cancel drops a pick still waiting for the tick",
+                 "[multi-printer][switch_flow][lifecycle]") {
+    flow_.add_printer_via_wizard();
+    set_wizard_cancel_callback(nullptr);
+    const std::string added = cfg_->get_active_printer_id();
+    REQUIRE(teardowns() == 1);
+
+    helix::ui::queue_update("test::pick_beta", [this] { flow_.request_switch("beta"); });
+    UpdateQueue::instance().drain();
+    flow_.cancel_add_printer_wizard();
+    lv_timer_handler();
+
+    CHECK(teardowns() == 2);
+    CHECK(cfg_->get_active_printer_id() == "alpha");
+    const auto ids = cfg_->get_printer_ids();
+    CHECK(std::find(ids.begin(), ids.end(), added) == ids.end());
+}

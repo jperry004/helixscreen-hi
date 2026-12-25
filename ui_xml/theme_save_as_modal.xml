@@ -1,0 +1,29 @@
+<?xml version="1.0"?>
+<!-- Copyright (C) 2025-2026 356C LLC -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Theme Save As Modal - Save theme with new name -->
+<!-- NOTE: Backdrop created programmatically by Modal system -->
+<component>
+  <!-- Dialog card (backdrop created programmatically) -->
+  <view name="theme_save_as_modal" extends="dialog_frame" title="Save Theme As" icon="palette">
+    <dialog_frame-body style_flex_cross_place="center">
+      <!-- Instructions -->
+      <text_small width="100%"
+                  text="Enter a name for your custom theme:" style_text_align="left" style_text_color="#text_muted"/>
+      <!-- Theme name input -->
+      <text_input name="theme_name_input"
+                  width="100%" height="#input_height" placeholder_text="My Custom Theme"
+                  placeholder_tag="My Custom Theme" translation_tag="My Custom Theme" style_margin_top="#space_sm"/>
+      <!-- Status message: shown while the Theme Editor has an error to report -->
+      <text_small name="save_as_status"
+                  width="100%" bind_text="theme_save_as_status" style_text_align="left" style_text_color="#danger">
+        <bind_flag_if_eq subject="theme_save_as_status_shown" flag="hidden" ref_value="0"/>
+      </text_small>
+    </dialog_frame-body>
+    <dialog_frame-footer>
+      <modal_button_row primary_text="Save"
+                        secondary_text="Cancel" primary_callback="on_theme_save_as_confirm"
+                        secondary_callback="on_theme_save_as_cancel"/>
+    </dialog_frame-footer>
+  </view>
+</component>

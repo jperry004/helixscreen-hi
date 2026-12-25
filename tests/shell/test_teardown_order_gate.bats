@@ -1,0 +1,47 @@
+#!/usr/bin/env bats
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Pins the order of the key calls in PrinterSession::teardown_printer_scope(), the one
+# ordered teardown behind both a printer switch and process exit, and of the exit tail
+# Application::shutdown() runs after it.
+
+load helpers
+
+TEARDOWN_SRC="src/application/printer_session.cpp"
+TEARDOWN_FN="PrinterSession::teardown_printer_scope"
+TEARDOWN_GOLDEN="tests/shell/fixtures/teardown_printer_scope_order.txt"
+
+TAIL_SRC="src/application/application_shutdown.cpp"
+TAIL_GOLDEN="tests/shell/fixtures/shutdown_exit_tail_order.txt"
+
+setup() {
+    cd "$BATS_TEST_DIRNAME/../.." || return 1
+    # shellcheck source=scripts/code_lint.sh
+    . scripts/code_lint.sh
+}
+
+@test "the teardown order gate fails when a function cannot be located" {
+    local mutated="${BATS_TEST_TMPDIR}/renamed.cpp"
+    sed -e 's@::teardown_printer_scope(@::teardown_renamed(@' "$TEARDOWN_SRC" > "$mutated"
+
+    run teardown_call_order "$mutated" "$TEARDOWN_FN" "$TEARDOWN_GOLDEN"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"could not locate"* ]]
+}
+
+@test "the lint names the function whose order drifted and passes the one that held" {
+    local root="$BATS_TEST_TMPDIR/root"
+    mkdir -p "$root/src/application" "$root/tests/shell/fixtures"
+    cp "$TEARDOWN_GOLDEN" "$TAIL_GOLDEN" "$root/tests/shell/fixtures/"
+    cp "$TAIL_SRC" "$root/$TAIL_SRC"
+    awk '
+        /^    m_panels\.reset\(\);$/ { held = $0; next }
+        held != "" && /^    m_subjects\.reset\(\);$/ { print; print held; held = ""; next }
+        { print }
+    ' "$TEARDOWN_SRC" > "$root/$TEARDOWN_SRC"
+    cd "$root" || return 1
+
+    run lint_teardown_call_order
+    [ "$status" -eq 1 ]
+    contains "PrinterSession::teardown_printer_scope() in $TEARDOWN_SRC" "$output"
+    lacks "Application::shutdown()" "$output"
+}

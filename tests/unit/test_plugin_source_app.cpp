@@ -1,0 +1,266 @@
+// Copyright (C) 2025-2026 356C LLC
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#if HELIX_HAS_PLUGINS
+
+#include "../fake_moonraker_client.h"
+#include "../lvgl_test_fixture.h"
+#include "../test_helpers/plugin_test_support.h"
+#include "../test_helpers/scoped_env.h"
+#include "core/update_queue.h"
+#include "moonraker_api_mock.h"
+#include "moonraker_client_mock.h"
+#include "moonraker_error.h"
+#include "plugin_source.h"
+#include "plugin_source_app.h"
+#include "printer_state.h"
+
+#include <algorithm>
+#include <string>
+#include <vector>
+
+#include "../catch_amalgamated.hpp"
+#include "hv/json.hpp"
+
+using namespace helix::plugin;
+using helix::plugin::test::read_text;
+using helix::plugin::test::TempDir;
+
+namespace {
+
+/// Serves a canned listing, or a failure, in place of the injected config root.
+class ScriptedFiles : public MoonrakerFileAPIMock {
+  public:
+    explicit ScriptedFiles(helix::IMoonrakerClient& client) : MoonrakerFileAPIMock(client) {}
+
+    std::vector<FileInfo> listing;
+    bool fail = false;
+    int whole_root_lists = 0;
+    std::vector<std::string> dirs_listed;
+
+    void get_directory(const std::string& root, const std::string& path,
+                       FileListCallback on_success, ErrorCallback on_error) override {
+        dirs_listed.push_back(path);
+        answering_directory_ = true;
+        MoonrakerFileAPIMock::get_directory(root, path, std::move(on_success), std::move(on_error));
+        answering_directory_ = false;
+    }
+
+    void list_files(const std::string& root, const std::string& path, bool recursive,
+                    FileListCallback on_success, ErrorCallback on_error) override {
+        (void)path;
+        (void)recursive;
+        if (!answering_directory_)
+            ++whole_root_lists;
+        if (fail) {
+            if (on_error)
+                on_error(MoonrakerError::unknown("mock listing failure", "list_files"));
+            return;
+        }
+        (void)root;
+        if (on_success)
+            on_success(listing);
+    }
+
+  private:
+    bool answering_directory_ = false;
+};
+
+/// Records every download_file_partial() call and serves canned bytes.
+class RecordingTransfers : public MoonrakerFileTransferAPIMock {
+  public:
+    RecordingTransfers(helix::MoonrakerClient& client, const std::string& http_base_url)
+        : MoonrakerFileTransferAPIMock(client, http_base_url) {}
+
+    struct PartialCall {
+        std::string root;
+        std::string path;
+        size_t max_bytes = 0;
+    };
+    std::vector<PartialCall> partials;
+    std::string body = "recording-body";
+    bool fail_next = false;
+
+    void download_file_partial(const std::string& root, const std::string& path, size_t max_bytes,
+                               StringCallback on_success, ErrorCallback on_error,
+                               CancelFlag = nullptr) override {
+        partials.push_back({root, path, max_bytes});
+        if (fail_next) {
+            if (on_error)
+                on_error(MoonrakerError::unknown("mock partial failure", "download_file_partial"));
+            return;
+        }
+        if (on_success)
+            on_success(body);
+    }
+};
+
+/// MoonrakerAPIMock with both file sub-APIs swapped for the fakes above.
+class RecordingApi : public MoonrakerAPIMock {
+  public:
+    RecordingApi(helix::MoonrakerClient& client, helix::PrinterState& state)
+        : MoonrakerAPIMock(client, state), xfers_(client, "http://127.0.0.1:1"), files_(client) {}
+
+    MoonrakerFileTransferAPI& transfers() override {
+        return xfers_;
+    }
+    MoonrakerFileAPI& files() override {
+        return files_;
+    }
+
+    RecordingTransfers xfers_;
+    ScriptedFiles files_;
+};
+
+/// One listing round trip through the production deps.
+std::vector<RemoteFile> listed(SourceDeps& deps, bool& ok) {
+    std::vector<RemoteFile> files;
+    bool done = false;
+    deps.list([&](bool o, std::vector<RemoteFile> f) {
+        ok = o;
+        files = std::move(f);
+        done = true;
+    });
+    // One queued step per folder, more of them than one drain call runs.
+    for (int i = 0; i < 1000 && !done; ++i)
+        helix::ui::UpdateQueue::instance().drain_until_empty();
+    REQUIRE(done);
+    return files;
+}
+
+/// The production deps over a scripted file API.
+struct ScriptedDepsFixture : public LVGLTestFixture {
+    MoonrakerClientMock client;
+    helix::PrinterState state;
+    RecordingApi api{client, state};
+    SourceDeps deps = make_moonraker_source_deps(&api);
+
+    void serve(std::initializer_list<const char*> paths) {
+        for (const char* path : paths) {
+            FileInfo f;
+            f.path = path;
+            api.files_.listing.push_back(f);
+        }
+    }
+    std::vector<RemoteFile> list(bool& ok) {
+        return listed(deps, ok);
+    }
+};
+
+} // namespace
+
+TEST_CASE("watch_plugin_changes asks for a sync on a plugin change or a finished update",
+          "[plugin][source_app][2254]") {
+    helix::test::FakeMoonrakerClient client;
+    int syncs = 0;
+    watch_plugin_changes(client, [&] { ++syncs; });
+    const auto update = [](bool complete) {
+        return json{{"method", "notify_update_response"},
+                    {"params", json::array({{{"application", "lanetag-helixscreen"},
+                                             {"message", "Updating"},
+                                             {"complete", complete}}})}};
+    };
+    const auto filelist = [](const std::string& path) {
+        return json{{"method", "notify_filelist_changed"},
+                    {"params", json::array({{{"action", "create_file"},
+                                             {"item", {{"root", "config"}, {"path", path}}}}})}};
+    };
+
+    REQUIRE(client.fire_notification("notify_update_response", update(false)));
+    CHECK(syncs == 0);
+    client.fire_notification("notify_update_response", update(true));
+    CHECK(syncs == 1);
+    client.fire_notification("notify_filelist_changed", filelist("helixscreen/plugins/x/a.lua"));
+    CHECK(syncs == 2);
+    client.fire_notification("notify_filelist_changed", filelist("printer.cfg"));
+    CHECK(syncs == 2);
+
+    unwatch_plugin_changes(client);
+    CHECK_FALSE(client.fire_notification("notify_update_response", update(true)));
+    CHECK(syncs == 2);
+}
+
+TEST_CASE_METHOD(ScriptedDepsFixture, "source deps list walks only the plugin folder's files",
+                 "[plugin][source_app]") {
+    FileInfo dir_entry;
+    dir_entry.path = "helixscreen/plugins/spark";
+    dir_entry.is_dir = true;
+    FileInfo lua;
+    lua.path = "helixscreen/plugins/spark/main.lua";
+    lua.size = 8;
+    lua.modified = 12.5;
+    api.files_.listing = {dir_entry, lua};
+    serve({"helixscreen/plugins/spark/ui/tile.xml", "helixscreen/plugins/spark/.git/config",
+           "mod_data/helixscreen/ui_xml/home.xml", "saved_variables.cfg"});
+
+    bool ok = false;
+    std::vector<RemoteFile> files = list(ok);
+
+    REQUIRE(ok);
+    REQUIRE(files.size() == 2); // no folders, git metadata or paths outside the plugin folder
+    std::sort(files.begin(), files.end(),
+              [](const RemoteFile& a, const RemoteFile& b) { return a.path < b.path; });
+    CHECK(files[0].path == "spark/main.lua");
+    CHECK(files[0].size == 8);
+    CHECK(files[0].modified == 12.5);
+    CHECK(files[1].path == "spark/ui/tile.xml");
+    CHECK(api.files_.whole_root_lists == 0);
+    CHECK(api.files_.dirs_listed == std::vector<std::string>{"helixscreen/plugins",
+                                                             "helixscreen/plugins/spark",
+                                                             "helixscreen/plugins/spark/ui"});
+
+    // A printer with no plugin folder reads as empty, not as a failure.
+    api.files_.listing.clear();
+    serve({"saved_variables.cfg"});
+    ok = false;
+    CHECK(list(ok).empty());
+    CHECK(ok);
+    CHECK(api.files_.whole_root_lists == 0);
+}
+
+TEST_CASE_METHOD(ScriptedDepsFixture, "source deps list fails rather than report a partial result",
+                 "[plugin][source_app]") {
+    SECTION("a tree past the folder limit") {
+        for (int i = 0; i < 300; ++i) {
+            FileInfo f;
+            f.path = "helixscreen/plugins/p" + std::to_string(i) + "/main.lua";
+            api.files_.listing.push_back(f);
+        }
+    }
+    SECTION("a failed listing") {
+        api.files_.fail = true;
+    }
+
+    bool ok = true;
+    const std::vector<RemoteFile> files = list(ok);
+
+    CHECK_FALSE(ok);
+    CHECK(files.empty());
+}
+
+TEST_CASE_METHOD(ScriptedDepsFixture, "source deps download passes the byte cap through",
+                 "[plugin][source_app]") {
+    TempDir tmp;
+    const std::string dest = tmp.file("main.lua");
+    bool ok = false;
+    deps.download("wd/main.lua", dest, 4097, [&](bool o, const std::string&) { ok = o; });
+
+    REQUIRE(api.xfers_.partials.size() == 1);
+    CHECK(api.xfers_.partials[0].root == "config");
+    CHECK(api.xfers_.partials[0].path == "helixscreen/plugins/wd/main.lua");
+    CHECK(api.xfers_.partials[0].max_bytes == 4097);
+    REQUIRE(ok);
+    CHECK(read_text(dest) == api.xfers_.body);
+
+    api.xfers_.fail_next = true;
+    bool ok2 = true;
+    std::string error;
+    deps.download("wd/ui/x.xml", tmp.file("x.xml"), 100, [&](bool o, const std::string& e) {
+        ok2 = o;
+        error = e;
+    });
+    CHECK_FALSE(ok2);
+    CHECK_FALSE(error.empty());
+}
+
+#endif // HELIX_HAS_PLUGINS
