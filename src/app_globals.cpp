@@ -602,8 +602,12 @@ std::string app_get_config_dir() {
 }
 
 bool updates_externally_managed() {
+    // Creality Hi build: never look for or offer HelixScreen updates; this build stays on
+    // its own version until it is moved on deliberately. HELIX_DISABLE_AUTO_UPDATES=1 in
+    // config/helixscreen.env says the same, and this default covers a start that skips the
+    // launcher. HELIX_DISABLE_AUTO_UPDATES=0 still turns checking back on.
     static const bool cached = compute_updates_externally_managed(
-        std::getenv("HELIX_DISABLE_AUTO_UPDATES"), helix::platform_defaults_to_external_updates());
+        std::getenv("HELIX_DISABLE_AUTO_UPDATES"), /*platform_default=*/true);
     return cached;
 }
 
