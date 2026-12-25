@@ -1,0 +1,8 @@
+[0;34mℹ[0m Launching helix-screen (private socket /tmp/helix-shot-38576.sock)...
+[0;34mℹ[0m Recipe: navigate filament
+[screenshot] recipe pass 1/1
+
+[0;32m✓[0m Screenshot ready!
+  File:  /tmp/ui-screenshot-hi-filament.png (5.0K)
+  Token: filament
+

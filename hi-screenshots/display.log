@@ -1,0 +1,8 @@
+[0;34mℹ[0m Launching helix-screen (private socket /tmp/helix-shot-39105.sock)...
+[0;34mℹ[0m Recipe: navigate settings; click row_display
+[screenshot] recipe pass 1/1
+
+[0;32m✓[0m Screenshot ready!
+  File:  /tmp/ui-screenshot-hi-display.png (5.5K)
+  Token: display
+

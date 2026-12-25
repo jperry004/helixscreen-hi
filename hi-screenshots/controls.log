@@ -1,0 +1,8 @@
+[0;34mℹ[0m Launching helix-screen (private socket /tmp/helix-shot-38841.sock)...
+[0;34mℹ[0m Recipe: navigate controls
+[screenshot] recipe pass 1/1
+
+[0;32m✓[0m Screenshot ready!
+  File:  /tmp/ui-screenshot-hi-controls.png (4.5K)
+  Token: controls
+

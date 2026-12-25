@@ -1,0 +1,8 @@
+[0;34mℹ[0m Launching helix-screen (private socket /tmp/helix-shot-38784.sock)...
+[0;34mℹ[0m Recipe: navigate controls; click btn_bed_temp
+[screenshot] recipe pass 1/1
+
+[0;32m✓[0m Screenshot ready!
+  File:  /tmp/ui-screenshot-hi-bed-temp.png (13K)
+  Token: bed-temp
+
