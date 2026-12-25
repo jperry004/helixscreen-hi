@@ -13,6 +13,11 @@
     <style name="country_row_stacked" layout="flex" flex_flow="column" flex_main_place="start" flex_cross_place="start"/>
     <style name="country_dropdown_beside" width="100%"/>
     <style name="country_dropdown_stacked" width="100%" flex_grow="0"/>
+    <!-- Creality Hi (240x320): the two columns stack and the page scrolls. -->
+    <style name="net_content_hi" flex_flow="column" pad_all="#space_sm"/>
+    <style name="net_left_hi" width="100%" height="content" flex_grow="0"/>
+    <style name="net_cards_hi" height="content" flex_grow="0"/>
+    <style name="net_right_hi" width="100%" height="240" flex_grow="0"/>
   </styles>
   <view name="network_settings_overlay" extends="overlay_panel" title="Network Settings" bg_color="#screen_bg">
     <!-- Two-Column Content Area -->
@@ -33,17 +38,24 @@
     <overlay_panel-overlay_content style_pad_all="#space_lg"
                                    style_pad_gap="#space_lg" scrollable="false" flex_flow="row"
                                    style_flex_main_place="start" style_flex_cross_place="start">
+      <bind_state_if cond="ui_breakpoint eq 0 and ui_is_portrait eq 1" state="user_4"/>
+      <style name="net_content_hi" selector="user_4"/>
+      <bind_flag_if cond="ui_breakpoint eq 0 and ui_is_portrait eq 1" flag="scrollable"/>
       <!-- ================================================================== -->
       <!-- LEFT COLUMN (40%) - WiFi status, Ethernet status, network test -->
       <!-- ================================================================== -->
       <lv_obj height="100%"
               flex_grow="4" style_pad_all="0" style_pad_gap="#space_sm" scrollable="false" flex_flow="column"
               style_flex_main_place="start" style_flex_cross_place="start">
+        <bind_state_if cond="ui_breakpoint eq 0 and ui_is_portrait eq 1" state="user_4"/>
+        <style name="net_left_hi" selector="user_4"/>
         <!-- Status cards take the space above Test Network and scroll when
              both transports are connected and their cards outgrow it -->
         <lv_obj name="status_cards"
                 width="100%" flex_grow="1" style_pad_all="0" style_pad_gap="#space_sm" flex_flow="column"
                 scroll_dir="ver">
+          <bind_state_if cond="ui_breakpoint eq 0 and ui_is_portrait eq 1" state="user_4"/>
+          <style name="net_cards_hi" selector="user_4"/>
           <!-- ============================================================== -->
           <!-- WiFi Status Card (Combined toggle + connection status) -->
           <!-- ============================================================== -->
@@ -258,6 +270,8 @@
       <lv_obj height="100%"
               flex_grow="6" style_pad_all="0" style_pad_gap="#space_md" scrollable="false" flex_flow="column"
               style_flex_main_place="start" style_flex_cross_place="start">
+        <bind_state_if cond="ui_breakpoint eq 0 and ui_is_portrait eq 1" state="user_4"/>
+        <style name="net_right_hi" selector="user_4"/>
         <!-- Header Row: Title + Count + Refresh Button -->
         <lv_obj width="100%"
                 height="content" style_pad_all="0" scrollable="false" flex_flow="row"

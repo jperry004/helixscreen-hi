@@ -89,6 +89,8 @@
         <lv_obj name="portrait_column"
                 width="100%" height="100%" style_pad_all="0" scrollable="false" flex_flow="column"
                 style_flex_main_place="start" style_flex_cross_place="center" style_pad_gap="#space_xs">
+          <!-- Creality Hi build: 240x320 has no room for every card, so the column scrolls. -->
+          <bind_flag_if cond="ui_breakpoint eq 0 and ui_is_portrait eq 1" flag="scrollable"/>
           <filament_head_strip/>
           <filament_temp_card/>
           <filament_material_group/>

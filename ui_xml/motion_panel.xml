@@ -85,6 +85,9 @@
          band the row is narrower than the overlay's at the same font size, so the
          home bar stops at 37% of it and each jog mode label keeps its full width. -->
     <style name="home_bar_band" max_width="37%"/>
+    <!-- Creality Hi build: the portrait Z column as a 2x2 grid at 240x320. -->
+    <style name="z_column_hi" flex_flow="row_wrap" pad_row="#space_xs" pad_column="#space_xs"/>
+    <style name="z_key_hi" width="47%" height="47%" flex_grow="0"/>
     <!-- Coordinate readouts mute an axis that is not homed: its reported
          position is not trustworthy, and "0.00" must not read as a real 0. -->
     <style name="axis_letter_homed" text_color="#primary"/>
@@ -349,16 +352,24 @@
                   height="100%" style_min_width="#motion_z_col_w" flex_grow="1" style_pad_all="0" style_border_opa="0"
                   scrollable="false" flex_flow="column" style_pad_gap="#space_xs">
             <bind_flag_if cond="motion_tab eq 0 and settings_motion_layout ne 0" flag="hidden"/>
+            <!-- Creality Hi build: at 240x320 the four Z keys sit two by two, tall enough
+                 for their icon over their label (state user_4). -->
+            <bind_state_if cond="ui_breakpoint eq 0" state="user_4"/>
+            <style name="z_column_hi" selector="user_4"/>
             <motion_jog_button name="z_up_large"
                                width="100%" jog="z_up_large" flex_grow="1" icon_position="top"
                                style_pad_hor="#space_xxs" icon="arrow_up" bind_icon="motion_z_up_icon"
                                label="motion_z_up_outer_label">
+              <bind_state_if cond="ui_breakpoint eq 0" state="user_4"/>
+              <style name="z_key_hi" selector="user_4"/>
               <bind_state_if_eq subject="motion_z_up_blocked" state="disabled" ref_value="1"/>
             </motion_jog_button>
             <motion_jog_button name="z_up_small"
                                width="100%" jog="z_up_small" flex_grow="1" icon_position="top"
                                style_pad_hor="#space_xxs" icon="arrow_up" bind_icon="motion_z_up_icon"
                                label="motion_z_up_inner_label">
+              <bind_state_if cond="ui_breakpoint eq 0" state="user_4"/>
+              <style name="z_key_hi" selector="user_4"/>
               <bind_state_if_eq subject="motion_z_up_blocked" state="disabled" ref_value="1"/>
             </motion_jog_button>
             <!-- Same widget and binding as the landscape column between the
@@ -367,6 +378,7 @@
             <lv_obj name="z_axis_label"
                     width="100%" height="content" style_pad_all="0" style_bg_opa="0" style_border_opa="0"
                     scrollable="false" flex_flow="row" style_flex_main_place="center">
+              <bind_flag_if cond="ui_breakpoint eq 0" flag="hidden"/>
               <toolhead_view name="z_axis_icon_head" width="#motion_z_head_size" height="#motion_z_head_size">
                 <bind_flag_if_eq subject="printer_bed_moves" flag="hidden" ref_value="1"/>
               </toolhead_view>
@@ -378,12 +390,16 @@
                                width="100%" jog="z_down_small" flex_grow="1" icon_position="top"
                                style_pad_hor="#space_xxs" icon="arrow_down" bind_icon="motion_z_down_icon"
                                label="motion_z_down_inner_label">
+              <bind_state_if cond="ui_breakpoint eq 0" state="user_4"/>
+              <style name="z_key_hi" selector="user_4"/>
               <bind_state_if_eq subject="motion_z_down_blocked" state="disabled" ref_value="1"/>
             </motion_jog_button>
             <motion_jog_button name="z_down_large"
                                width="100%" jog="z_down_large" flex_grow="1" icon_position="top"
                                style_pad_hor="#space_xxs" icon="arrow_down" bind_icon="motion_z_down_icon"
                                label="motion_z_down_outer_label">
+              <bind_state_if cond="ui_breakpoint eq 0" state="user_4"/>
+              <style name="z_key_hi" selector="user_4"/>
               <bind_state_if_eq subject="motion_z_down_blocked" state="disabled" ref_value="1"/>
             </motion_jog_button>
           </lv_obj>

@@ -17,7 +17,7 @@
       <text_small text="Temperature" text_transform="uppercase" style_translate_y="2" style_text_color="#text"/>
     </lv_obj>
     <!-- Portrait has the height for one line of readings only. -->
-    <heater_rows status_lines="false" across="ui_is_portrait"/>
+    <heater_rows status_lines="false" across="heater_rows_portrait_wide"/>
     <lv_obj width="100%"
             height="content" style_pad_all="0" scrollable="false" flex_flow="row" style_flex_cross_place="center"
             style_pad_gap="#space_xs">

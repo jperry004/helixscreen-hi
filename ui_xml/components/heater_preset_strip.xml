@@ -40,7 +40,9 @@
   <view extends="lv_obj"
         width="100%" height="content" style_pad_all="0" style_border_width="0" style_bg_opa="0" scrollable="false"
         flex_flow="column" style_flex_main_place="end" style_pad_gap="#space_xs">
-    <if cond="ui_breakpoint lt 1 or ui_is_portrait eq 1 or ${material} eq 0">
+    <!-- Creality Hi build: at 240x320 (micro portrait) the presets take the three-row
+         layout, two across, so a material name like ABS/ASA is not cut. -->
+    <if cond="(ui_breakpoint lt 1 and ui_is_portrait eq 0) or (ui_breakpoint ge 1 and ui_is_portrait eq 1) or ${material} eq 0">
       <lv_obj name="${heater}_preset_row_1" scrollable="false">
         <style name="hp_row"/>
         <heater_preset_button width="0"

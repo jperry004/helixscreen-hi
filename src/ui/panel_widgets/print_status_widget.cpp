@@ -4,11 +4,13 @@
 #include "print_status_widget.h"
 
 #include "ui_callback_helpers.h"
+#include "ui_error_reporting.h"
 #include "ui_event_safety.h"
 #include "ui_nav.h"
 #include "ui_overlay_temp_graph.h"
 #include "ui_panel_print_select.h"
 #include "ui_panel_print_status.h"
+#include "ui_print_start_controller.h"
 #include "ui_pause_markers.h"
 #include "ui_toast_manager.h"
 #include "ui_utils.h"
@@ -152,11 +154,12 @@ PrintStatusTileParts measure_print_status_tile_parts() {
         rung_box((std::max(p.active.cell.w, controls_icon_w) + sm) * 100 / 65, p.active.cell.h);
     p.preparing.wide = rung_box(p.active.wide.w, p.preparing.cell.h);
 
-    // Idle: the buttons are the Glance; a Cell puts the name over them.
-    const int icon_buttons_w = 2 * btn + xs;
-    p.idle.glance = rung_box(icon_buttons_w, btn);
-    p.idle.cell = rung_box(std::max(icon_buttons_w, name_w), body_h + xs + btn);
-    p.idle.wide = rung_box((std::max(icon_buttons_w, name_w) + sm) * 100 / 65, p.idle.cell.h);
+    // Idle (Creality Hi build): the whole tile is the Redo last print button, so
+    // no button row is drawn; the name is the Glance, and a Cell takes the picture
+    // above it.
+    p.idle.glance = rung_box(name_w, body_h);
+    p.idle.cell = rung_box(name_w, body_h);
+    p.idle.wide = rung_box((name_w + sm) * 100 / 65, p.idle.cell.h);
     p.idle_detail = {measure_text_px("88…", small), small_h + xxs};
     const int files_w = measure_text_px(lv_tr("Print Files"), body);
     const int reprint_w = measure_text_px(lv_tr("Reprint"), body);
@@ -435,8 +438,10 @@ void PrintStatusWidget::on_deactivate() {
 }
 
 void PrintStatusWidget::set_config(const nlohmann::json& config) {
-    idle_tips_ = !(config.is_object() && config.contains(kConfigIdleTips) &&
-                   config[kConfigIdleTips].is_boolean() && !config[kConfigIdleTips].get<bool>());
+    // Creality Hi build: tips start off, so the idle tile is the Redo last print
+    // button (picture and name). Edit mode's configure still turns them on.
+    idle_tips_ = config.is_object() && config.contains(kConfigIdleTips) &&
+                 config[kConfigIdleTips].is_boolean() && config[kConfigIdleTips].get<bool>();
 }
 
 bool PrintStatusWidget::on_edit_configure() {
@@ -721,7 +726,8 @@ void PrintStatusWidget::handle_print_card_clicked() {
         if (!PrintStatusPanel::push_overlay(parent_screen_))
             spdlog::error("[PrintStatusWidget] Failed to push print status overlay");
     } else {
-        handle_print_files();
+        // Creality Hi build: idle, the tile is the Redo last print button.
+        handle_reprint();
     }
 }
 
@@ -736,16 +742,23 @@ void PrintStatusWidget::handle_reprint() {
                                           ? history->get_newest_existing_job()
                                           : nullptr;
     if (!last_job) {
+        // Nothing to redo yet: the tile opens the print files instead.
         spdlog::info("[PrintStatusWidget] Reprint: no reprintable print in history");
+        handle_print_files();
         return;
     }
-    spdlog::info("[PrintStatusWidget] Reprint -> {}", last_job->filename);
-    helix::nav::set_active(PanelId::PrintSelect);
-    if (auto* panel = get_print_select_panel(printer_state_, get_moonraker_api())) {
-        panel->set_return_to_home_on_close();
-        if (!panel->select_file_by_name(last_job->filename))
-            panel->set_pending_file_selection(last_job->filename);
+    // Creality Hi build: Redo last print starts the same file straight away, the
+    // way Print Status's own Reprint does. No file view, no pre-print options and
+    // no calibration step; the file's own start G-code runs as normal. The start
+    // still passes the usual pre-print checks (busy printer, filament operation).
+    IMoonrakerAPI* api = get_moonraker_api();
+    if (!api) {
+        NOTIFY_ERROR(lv_tr("Cannot reprint: not connected to printer"));
+        return;
     }
+    spdlog::info("[PrintStatusWidget] Redo last print -> {}", last_job->filename);
+    print_start_controller_for(printer_state_, api)
+        .initiate_reprint(last_job->filename, /*path=*/"", /*tools_used=*/{}, []() {}, []() {});
 }
 
 // Pictures

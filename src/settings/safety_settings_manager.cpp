@@ -24,7 +24,9 @@ static constexpr settings::PersistedSetting kSafetySettings[] = {
      0, 0, 1, "cancel_escalation_enabled"},
     {"settings_macro_confirm", "/safety/macro_require_confirmation", Scope::Global, true, 1, 0, 1,
      "macro_confirm"},
-    {"settings_allow_cold_extrude", "/safety/allow_cold_extrude", Scope::Global, true, 0, 0, 1,
+    // Creality Hi build: on by default, so Load runs LOAD_MATERIAL straight away and its
+    // cold grab happens before the macro heats the nozzle.
+    {"settings_allow_cold_extrude", "/safety/allow_cold_extrude", Scope::Global, true, 1, 0, 1,
      "allow_cold_extrude"},
     {"settings_tool_change_confirm", "/safety/tool_change_require_confirmation", Scope::Global,
      true, 1, 0, 1, "tool_change_confirm"},

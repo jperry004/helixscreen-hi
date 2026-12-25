@@ -78,7 +78,9 @@
           </text_small>
         </lv_obj>
       </lv_obj>
-      <lv_obj name="ps_idle_buttons"
+      <!-- Creality Hi build: the idle tile is one Redo last print button (tap the
+           card), so the Print Files / Reprint row is not shown. -->
+      <lv_obj name="ps_idle_buttons" hidden="true"
               width="100%" height="content" style_pad_all="0" flex_flow="row" style_pad_gap="#space_xs"
               scrollable="false" clickable="false" event_bubble="true">
         <ui_button name="ps_files_btn"
