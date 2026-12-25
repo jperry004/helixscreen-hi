@@ -76,6 +76,14 @@
                       clickable="false" event_bubble="true">
             <bind_flag_if_eq subject="${inst}_tile_show_detail" flag="hidden" ref_value="0"/>
           </text_small>
+          <!-- Creality Hi build: a visible primary button says the tile reprints
+               the last print, instead of leaving it to the filename alone. -->
+          <ui_button name="ps_idle_redo_btn"
+                     width="100%" height="#button_height_sm" icon="restart" text="Reprint Last" variant="primary"
+                     long_mode="dots">
+            <bind_flag_if_eq subject="print_status_idle_has_last" flag="hidden" ref_value="0"/>
+            <event_cb trigger="clicked" callback="library_last_cb"/>
+          </ui_button>
         </lv_obj>
       </lv_obj>
       <!-- Creality Hi build: the idle tile is one Redo last print button (tap the
