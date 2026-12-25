@@ -1116,16 +1116,22 @@ inline int row_width(const std::vector<CalloutChipIn>& chips, int gap, bool plai
 inline bool try_row_below(const CalloutLayoutInput& in, CalloutLayout& out) {
     if (in.row.w <= 0 || in.budget.empty())
         return false;
+    // Creality Hi build: where the row may shrink the picture (240x320), every chip but a
+    // heater's may be left out so the heaters keep their row.
+    const auto sheddable = [&](const CalloutChipIn& c) {
+        return c.expendable || (in.row.picture_may_shrink && c.kind != CalloutKind::Nozzle &&
+                                c.kind != CalloutKind::Bed && c.kind != CalloutKind::Chamber);
+    };
     std::vector<CalloutKind> by_rank;
     for (const auto& c : in.budget)
-        if (c.expendable)
+        if (sheddable(c))
             by_rank.push_back(c.kind);
     sort_small(by_rank.begin(), by_rank.end(),
                [](CalloutKind a, CalloutKind b) { return dock_rank(a) < dock_rank(b); });
     const auto shed = [&](std::vector<CalloutChipIn> v, size_t n) {
         v.erase(std::remove_if(v.begin(), v.end(),
                                [&](const CalloutChipIn& c) {
-                                   return c.expendable &&
+                                   return sheddable(c) &&
                                           std::find(by_rank.begin(), by_rank.begin() + long(n),
                                                     c.kind) != by_rank.begin() + long(n);
                                }),
@@ -1171,7 +1177,7 @@ inline bool try_row_below(const CalloutLayoutInput& in, CalloutLayout& out) {
         while (row_width(active, in.gap, plain) > in.row.w) {
             auto victim = active.end();
             for (auto it = active.begin(); it != active.end(); ++it)
-                if (it->expendable &&
+                if (sheddable(*it) &&
                     (victim == active.end() || dock_rank(it->kind) < dock_rank(victim->kind)))
                     victim = it;
             if (victim == active.end())
