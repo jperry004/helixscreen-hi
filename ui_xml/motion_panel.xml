@@ -354,13 +354,13 @@
             <bind_flag_if cond="motion_tab eq 0 and settings_motion_layout ne 0" flag="hidden"/>
             <!-- Creality Hi build: at 240x320 the four Z keys sit two by two, tall enough
                  for their icon over their label (state user_4). -->
-            <bind_state_if cond="ui_breakpoint eq 0" state="user_4"/>
+            <bind_state_if cond="ui_breakpoint eq 0 and ui_is_portrait eq 1" state="user_4"/>
             <style name="z_column_hi" selector="user_4"/>
             <motion_jog_button name="z_up_large"
                                width="100%" jog="z_up_large" flex_grow="1" icon_position="top"
                                style_pad_hor="#space_xxs" icon="arrow_up" bind_icon="motion_z_up_icon"
                                label="motion_z_up_outer_label">
-              <bind_state_if cond="ui_breakpoint eq 0" state="user_4"/>
+              <bind_state_if cond="ui_breakpoint eq 0 and ui_is_portrait eq 1" state="user_4"/>
               <style name="z_key_hi" selector="user_4"/>
               <bind_state_if_eq subject="motion_z_up_blocked" state="disabled" ref_value="1"/>
             </motion_jog_button>
@@ -368,7 +368,7 @@
                                width="100%" jog="z_up_small" flex_grow="1" icon_position="top"
                                style_pad_hor="#space_xxs" icon="arrow_up" bind_icon="motion_z_up_icon"
                                label="motion_z_up_inner_label">
-              <bind_state_if cond="ui_breakpoint eq 0" state="user_4"/>
+              <bind_state_if cond="ui_breakpoint eq 0 and ui_is_portrait eq 1" state="user_4"/>
               <style name="z_key_hi" selector="user_4"/>
               <bind_state_if_eq subject="motion_z_up_blocked" state="disabled" ref_value="1"/>
             </motion_jog_button>
@@ -378,7 +378,7 @@
             <lv_obj name="z_axis_label"
                     width="100%" height="content" style_pad_all="0" style_bg_opa="0" style_border_opa="0"
                     scrollable="false" flex_flow="row" style_flex_main_place="center">
-              <bind_flag_if cond="ui_breakpoint eq 0" flag="hidden"/>
+              <bind_flag_if cond="ui_breakpoint eq 0 and ui_is_portrait eq 1" flag="hidden"/>
               <toolhead_view name="z_axis_icon_head" width="#motion_z_head_size" height="#motion_z_head_size">
                 <bind_flag_if_eq subject="printer_bed_moves" flag="hidden" ref_value="1"/>
               </toolhead_view>
@@ -390,7 +390,7 @@
                                width="100%" jog="z_down_small" flex_grow="1" icon_position="top"
                                style_pad_hor="#space_xxs" icon="arrow_down" bind_icon="motion_z_down_icon"
                                label="motion_z_down_inner_label">
-              <bind_state_if cond="ui_breakpoint eq 0" state="user_4"/>
+              <bind_state_if cond="ui_breakpoint eq 0 and ui_is_portrait eq 1" state="user_4"/>
               <style name="z_key_hi" selector="user_4"/>
               <bind_state_if_eq subject="motion_z_down_blocked" state="disabled" ref_value="1"/>
             </motion_jog_button>
@@ -398,7 +398,7 @@
                                width="100%" jog="z_down_large" flex_grow="1" icon_position="top"
                                style_pad_hor="#space_xxs" icon="arrow_down" bind_icon="motion_z_down_icon"
                                label="motion_z_down_outer_label">
-              <bind_state_if cond="ui_breakpoint eq 0" state="user_4"/>
+              <bind_state_if cond="ui_breakpoint eq 0 and ui_is_portrait eq 1" state="user_4"/>
               <style name="z_key_hi" selector="user_4"/>
               <bind_state_if_eq subject="motion_z_down_blocked" state="disabled" ref_value="1"/>
             </motion_jog_button>

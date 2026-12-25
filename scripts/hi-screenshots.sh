@@ -11,6 +11,7 @@ TOKENS=(home print-status print-live filament extrusion print-select nozzle-temp
         controls motion fan settings advanced display ams)
 fail=0
 for t in "${TOKENS[@]}"; do
+    rm -f "/tmp/ui-screenshot-hi-$t.png"
     if ./scripts/screenshot.sh helix-screen "hi-$t" "$t" --test -s 240x320 "$@" >"$OUT/$t.log" 2>&1 &&
         [ -f "/tmp/ui-screenshot-hi-$t.png" ]; then
         cp "/tmp/ui-screenshot-hi-$t.png" "$OUT/$t.png"
