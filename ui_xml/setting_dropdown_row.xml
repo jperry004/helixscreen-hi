@@ -23,6 +23,10 @@
     <!-- See setting_row: an event callback that explains the setting. -->
     <prop name="info_callback" type="string" default=""/>
   </api>
+  <styles>
+    <!-- Creality Hi build: at 240x320 a third of the row cuts the choice off. -->
+    <style name="dropdown_hi" width="48%" pad_hor="#space_xs" text_font="#font_small"/>
+  </styles>
   <view name="dropdown_row"
         extends="setting_row" label="$label" label_tag="$label_tag" icon="$icon" description="$description"
         description_tag="$description_tag" hide_description="$hide_description" disabled="$disabled"
@@ -33,6 +37,8 @@
                  width="$dropdown_width" height="content" options="$options" options_tag="$options_tag"
                  bind_options="$bind_options" bind_selected="$bind_selected" style_radius="#border_radius">
       <bind_state_if_eq subject="$disabled" state="disabled" ref_value="$disabled_ref_value"/>
+      <bind_state_if cond="ui_breakpoint eq 0 and ui_is_portrait eq 1" state="user_4"/>
+      <style name="dropdown_hi" selector="user_4"/>
       <event_cb trigger="value_changed" callback="$callback"/>
     </lv_dropdown>
   </view>

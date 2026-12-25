@@ -110,6 +110,9 @@ struct CalloutRowBelow {
     /// hidden. The row is judged against the area with these given back, so the
     /// decision is the same whether the strip shows or not.
     int taken = 0;
+    /// Creality Hi build: the row may take its height from the picture, which then
+    /// shrinks to fit (240x320, where chips beside or over the picture overlap).
+    bool picture_may_shrink = false;
 };
 
 struct CalloutLayoutInput {
@@ -1144,7 +1147,8 @@ inline bool try_row_below(const CalloutLayoutInput& in, CalloutLayout& out) {
         const CalloutRect full = fit_image(in.area_w, full_h, in.image_w, in.image_h);
         const CalloutRect kept = fit_image(in.area_w, full_h - take, in.image_w, in.image_h);
         // A taller chip shed later may leave a shorter row that fits.
-        if (full.w <= 0 || kept.w != full.w || kept.h != full.h)
+        if (full.w <= 0 || kept.w <= 0 ||
+            (!in.row.picture_may_shrink && (kept.w != full.w || kept.h != full.h)))
             continue;
 
         out = {};

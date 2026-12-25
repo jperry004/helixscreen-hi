@@ -131,6 +131,8 @@
                 width="100%" height="content" style_pad_all="0" style_pad_bottom="#space_xs" style_border_opa="0"
                 scrollable="true" scroll_dir="hor" scrollbar_mode="off" flex_flow="row" style_pad_gap="#space_xs"
                 style_flex_cross_place="center">
+          <!-- Creality Hi build: at 240x320 the chart needs this row's height. -->
+          <bind_flag_if cond="ui_breakpoint eq 0 and ui_is_portrait eq 1" flag="hidden"/>
           <!-- Chips populated programmatically in C++ -->
         </lv_obj>
         <!-- Graph fills remaining space. No min_height floor: flex_grow gives
