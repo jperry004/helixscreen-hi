@@ -22,6 +22,7 @@
 #include "filament_op_router.h"
 #include "i_moonraker_client.h"
 #include "lvgl.h"
+#include "macro_param_cache.h"
 #include "moonraker_api.h"
 #include "print_lifecycle_state.h"
 #include "printer_print_state.h"
@@ -798,6 +799,51 @@ void execute_filament_load(AmsBackend* backend, int slot, const FilamentOpSurfac
         return;
     }
     helix::usage::count(helix::usage::Action::FilamentLoadUi);
+
+    // Creality Hi build: grab the filament COLD before anything can heat. The printer's
+    // GRAB_FILAMENT macro (the Hi tool's cold-grab) turns the extruder gears a few mm when
+    // the toolhead sensor sees filament, so the filament is held from the moment Load is
+    // pressed. The load then carries on exactly as before, whether or not the grab ran.
+    // Skipped while a job holds the machine and where the macro is not installed.
+    auto* grab_api = get_moonraker_api();
+    if (grab_api && helix::MacroParamCache::instance().has_macro("GRAB_FILAMENT") &&
+        !job_holds_machine(get_printer_state().print_state().get_print_lifecycle())) {
+        spdlog::info("{} Cold grab first: GRAB_FILAMENT", surface.log_tag);
+        // The grab takes a round trip, so the rest runs as a deferred dispatch does: on
+        // the main thread, against the live backend, for a surface that may be gone.
+        auto carry_on = [slot, ds = deferred_surface(surface)]() {
+            helix::ui::queue_update("filament_op_execute::after_cold_grab", [slot, ds]() {
+                const FilamentOpSurface s = at_dispatch(ds);
+                AmsBackend* live = AmsState::instance().get_backend();
+                AmsSystemInfo live_sys;
+                const BackendCaps live_caps = read_backend_caps(live, live_sys, slot);
+                const FilamentOpPlan live_plan = plan_live_load(live_sys, live_caps, slot);
+                const PreheatSkip skip =
+                    preheat_skip_reason(live_plan, StandardMacroSlot::LoadFilament, live);
+                preheat_then(
+                    FilamentHeatOp::Load, skip, slot, s,
+                    [live, slot, s, live_plan](FilamentOpTicket ticket) {
+                        dispatch_load(live, slot, s, live_plan, ticket);
+                    },
+                    [slot, ds](FilamentOpTicket ticket) {
+                        AmsBackend* now_backend = AmsState::instance().get_backend();
+                        AmsSystemInfo now_sys;
+                        const BackendCaps now_caps = read_backend_caps(now_backend, now_sys, slot);
+                        dispatch_load(now_backend, slot, at_dispatch(ds),
+                                      plan_live_load(now_sys, now_caps, slot), ticket);
+                    });
+            });
+        };
+        grab_api->execute_gcode(
+            "GRAB_FILAMENT", [carry_on]() { carry_on(); },
+            [carry_on, tag = surface.log_tag](const MoonrakerError& err) {
+                spdlog::warn("{} Cold grab failed ({}), loading anyway", tag, err.message);
+                carry_on();
+            },
+            /*timeout_ms=*/15000, /*silent=*/true);
+        return;
+    }
+
     const PreheatSkip skip = preheat_skip_reason(plan, StandardMacroSlot::LoadFilament, backend);
     preheat_then(
         FilamentHeatOp::Load, skip, slot, surface,

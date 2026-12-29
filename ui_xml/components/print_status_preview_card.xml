@@ -33,6 +33,8 @@
     <style name="corner_row_tucked"
            translate_x="#corner_button_pull" translate_y="#corner_button_pull" pad_left="#space_xs" pad_top="#space_xs"
            pad_gap="0"/>
+    <!-- Creality Hi (240x320): a column at the top right, clear of the layer count. -->
+    <style name="corner_row_hi" align="top_right" flex_flow="column" translate_x="0" pad_right="0"/>
     <style name="corner_button_tucked"
            width="#touch_target_min" height="#touch_target_min" transform_width="#corner_button_pull"
            transform_height="#corner_button_pull"/>
@@ -90,6 +92,10 @@
             width="content" height="content" ignore_layout="true" align="top_left" flex_flow="row" style_bg_opa="0"
             style_border_width="0" clickable="false" scrollable="false">
       <style name="corner_row"/>
+      <!-- Creality Hi (240x320): the card is too short for a top-left row clear of
+           the layer count, so the buttons stand in a column at the top right. -->
+      <bind_state_if cond="ui_breakpoint eq 0 and ui_is_portrait eq 1" state="user_4"/>
+      <style name="corner_row_hi" selector="user_4"/>
       <bind_flag_if cond="preparing_visible eq 1 or show_complete_overlay eq 1 or show_cancelled_overlay eq 1 or show_error_overlay eq 1"
                     flag="hidden"/>
       <bind_style_if name="corner_row_tucked" cond="ui_breakpoint le 1"/>

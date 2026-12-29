@@ -472,7 +472,10 @@ void AbortManager::complete_abort(const char* message) {
     // Set print outcome to CANCELLED for UI badge display
     // Moonraker reports "standby" after M112+restart, not "cancelled"
     lifetime_.defer("AbortManager::print_outcome", [this]() {
-        if (printer_state_) {
+        // RAW_PRINT_STATE_OK: a cancel macro may only pause at the first press.
+        // Then the job is not over, and the printer reports its end itself.
+        if (printer_state_ &&
+            printer_state_->print_state().get_print_job_state() != PrintJobState::PAUSED) {
             printer_state_->print_state().set_print_outcome(PrintOutcome::CANCELLED);
         }
     });

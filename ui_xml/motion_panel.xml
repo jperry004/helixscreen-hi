@@ -60,6 +60,15 @@
     <string name="motion_mode_font_large" value="noto_sans_20"/>
     <string name="motion_mode_font_xlarge" value="noto_sans_24"/>
     <string name="motion_mode_font_xxlarge" value="noto_sans_32"/>
+    <!-- The landscape Z keys' label face: body text, one step down at micro, where the
+         arrow and "10mm · Z+" share a 66px key. -->
+    <string name="motion_z_key_font_micro" value="noto_sans_light_10"/>
+    <string name="motion_z_key_font_tiny" value="noto_sans_12"/>
+    <string name="motion_z_key_font_small" value="noto_sans_14"/>
+    <string name="motion_z_key_font_medium" value="noto_sans_18"/>
+    <string name="motion_z_key_font_large" value="noto_sans_20"/>
+    <string name="motion_z_key_font_xlarge" value="noto_sans_24"/>
+    <string name="motion_z_key_font_xxlarge" value="noto_sans_32"/>
     <px name="motion_mode_row_h_micro" value="26"/>
     <px name="motion_mode_row_h_tiny" value="28"/>
     <px name="motion_mode_row_h_small" value="48"/>
@@ -73,6 +82,10 @@
          so a near-square key holds "10mm"; below that a key is too short to
          stack, and the column widens to fit the label beside the arrow. -->
     <subject_expr name="motion_z_keys_stacked" expr="ui_breakpoint ge 2"/>
+    <!-- Creality Hi build: 320x240. The single-axis home bar goes (the pad's centre homes
+         all, Controls homes each axis) and the margins shrink, so the jog modes and the Z
+         keys keep their whole labels (state user_3). -->
+    <subject_expr name="motion_micro" expr="ui_breakpoint eq 0 and ui_is_portrait eq 0"/>
   </subjects>
   <!-- Motion Sub-Screen: XYZ Movement & Homing -->
   <!-- Coordinates live in the header slot on landscape screens and in a slim
@@ -85,6 +98,14 @@
          band the row is narrower than the overlay's at the same font size, so the
          home bar stops at 37% of it and each jog mode label keeps its full width. -->
     <style name="home_bar_band" max_width="37%"/>
+    <!-- Creality Hi build: the portrait Z column as a 2x2 grid at 240x320. -->
+    <style name="z_column_hi" flex_flow="row_wrap" pad_row="#space_xs" pad_column="#space_xs"/>
+    <style name="z_key_hi" width="47%" height="47%" flex_grow="0"/>
+    <style name="content_micro" pad_all="#space_xs" pad_column="#space_xs"/>
+    <style name="gap_micro" pad_column="#space_xs" pad_row="#space_xs"/>
+    <style name="rail_micro" min_width="40"/>
+    <style name="header_gap_micro" pad_left="0" pad_column="#space_xs"/>
+    <style name="swap_micro" min_width="20"/>
     <!-- Coordinate readouts mute an axis that is not homed: its reported
          position is not trustworthy, and "0.00" must not read as a real 0. -->
     <style name="axis_letter_homed" text_color="#primary"/>
@@ -139,6 +160,8 @@
                 style_border_width="0" scrollable="false" clickable="false" flex_flow="row" style_pad_gap="#space_sm"
                 style_flex_cross_place="center" style_flex_track_place="center">
           <bind_flag_if_eq subject="ui_is_portrait" flag="hidden" ref_value="1"/>
+          <bind_state_if cond="motion_micro eq 1" state="user_3"/>
+          <style name="header_gap_micro" selector="user_3"/>
           <lv_obj name="header_pos_x_group"
                   width="content" height="100%" clickable="true" style_pad_all="0" style_bg_opa="0"
                   style_border_width="0" scrollable="false" flex_flow="row" style_pad_gap="#space_xs"
@@ -192,6 +215,8 @@
                   style_pad_all="0" style_pad_gap="#space_xs" style_bg_opa="0" style_border_width="0" scrollable="false"
                   flex_flow="row" style_flex_main_place="center" style_flex_cross_place="center"
                   style_flex_track_place="center">
+            <bind_state_if cond="motion_micro eq 1" state="user_3"/>
+            <style name="swap_micro" selector="user_3"/>
             <event_cb trigger="clicked" callback="on_motion_swap_coords_clicked"/>
             <icon src="swap_horizontal" size="xs">
               <bind_style name="coords_swap_actual" subject="settings_motion_show_actual_position" ref_value="1"/>
@@ -202,11 +227,11 @@
                  actual) carries the toggle there, so the title keeps its room. -->
             <lv_label name="header_pos_swap_target" text="Target" style_text_font="#font_small">
               <bind_style name="coords_swap_commanded" subject="settings_motion_show_actual_position" ref_value="0"/>
-              <bind_flag_if cond="settings_motion_show_actual_position eq 1 or ui_breakpoint eq 2" flag="hidden"/>
+              <bind_flag_if cond="settings_motion_show_actual_position eq 1 or ui_breakpoint eq 2 or motion_micro eq 1" flag="hidden"/>
             </lv_label>
             <lv_label name="header_pos_swap_actual" text="Actual" style_text_font="#font_small">
               <bind_style name="coords_swap_actual" subject="settings_motion_show_actual_position" ref_value="1"/>
-              <bind_flag_if cond="settings_motion_show_actual_position eq 0 or ui_breakpoint eq 2" flag="hidden"/>
+              <bind_flag_if cond="settings_motion_show_actual_position eq 0 or ui_breakpoint eq 2 or motion_micro eq 1" flag="hidden"/>
             </lv_label>
           </lv_obj>
         </lv_obj>
@@ -349,16 +374,24 @@
                   height="100%" style_min_width="#motion_z_col_w" flex_grow="1" style_pad_all="0" style_border_opa="0"
                   scrollable="false" flex_flow="column" style_pad_gap="#space_xs">
             <bind_flag_if cond="motion_tab eq 0 and settings_motion_layout ne 0" flag="hidden"/>
+            <!-- Creality Hi build: at 240x320 the four Z keys sit two by two, tall enough
+                 for their icon over their label (state user_4). -->
+            <bind_state_if cond="ui_breakpoint eq 0 and ui_is_portrait eq 1" state="user_4"/>
+            <style name="z_column_hi" selector="user_4"/>
             <motion_jog_button name="z_up_large"
                                width="100%" jog="z_up_large" flex_grow="1" icon_position="top"
                                style_pad_hor="#space_xxs" icon="arrow_up" bind_icon="motion_z_up_icon"
                                label="motion_z_up_outer_label">
+              <bind_state_if cond="ui_breakpoint eq 0 and ui_is_portrait eq 1" state="user_4"/>
+              <style name="z_key_hi" selector="user_4"/>
               <bind_state_if_eq subject="motion_z_up_blocked" state="disabled" ref_value="1"/>
             </motion_jog_button>
             <motion_jog_button name="z_up_small"
                                width="100%" jog="z_up_small" flex_grow="1" icon_position="top"
                                style_pad_hor="#space_xxs" icon="arrow_up" bind_icon="motion_z_up_icon"
                                label="motion_z_up_inner_label">
+              <bind_state_if cond="ui_breakpoint eq 0 and ui_is_portrait eq 1" state="user_4"/>
+              <style name="z_key_hi" selector="user_4"/>
               <bind_state_if_eq subject="motion_z_up_blocked" state="disabled" ref_value="1"/>
             </motion_jog_button>
             <!-- Same widget and binding as the landscape column between the
@@ -367,6 +400,7 @@
             <lv_obj name="z_axis_label"
                     width="100%" height="content" style_pad_all="0" style_bg_opa="0" style_border_opa="0"
                     scrollable="false" flex_flow="row" style_flex_main_place="center">
+              <bind_flag_if cond="ui_breakpoint eq 0 and ui_is_portrait eq 1" flag="hidden"/>
               <toolhead_view name="z_axis_icon_head" width="#motion_z_head_size" height="#motion_z_head_size">
                 <bind_flag_if_eq subject="printer_bed_moves" flag="hidden" ref_value="1"/>
               </toolhead_view>
@@ -378,12 +412,16 @@
                                width="100%" jog="z_down_small" flex_grow="1" icon_position="top"
                                style_pad_hor="#space_xxs" icon="arrow_down" bind_icon="motion_z_down_icon"
                                label="motion_z_down_inner_label">
+              <bind_state_if cond="ui_breakpoint eq 0 and ui_is_portrait eq 1" state="user_4"/>
+              <style name="z_key_hi" selector="user_4"/>
               <bind_state_if_eq subject="motion_z_down_blocked" state="disabled" ref_value="1"/>
             </motion_jog_button>
             <motion_jog_button name="z_down_large"
                                width="100%" jog="z_down_large" flex_grow="1" icon_position="top"
                                style_pad_hor="#space_xxs" icon="arrow_down" bind_icon="motion_z_down_icon"
                                label="motion_z_down_outer_label">
+              <bind_state_if cond="ui_breakpoint eq 0 and ui_is_portrait eq 1" state="user_4"/>
+              <style name="z_key_hi" selector="user_4"/>
               <bind_state_if_eq subject="motion_z_down_blocked" state="disabled" ref_value="1"/>
             </motion_jog_button>
           </lv_obj>
@@ -456,6 +494,8 @@
       <lv_obj name="overlay_content"
               width="100%" flex_grow="1" style_pad_all="#space_sm" style_pad_hor="#space_lg" scrollable="false"
               style_border_opa="0" flex_flow="row" style_pad_gap="#space_md">
+        <bind_state_if cond="motion_micro eq 1" state="user_3"/>
+        <style name="content_micro" selector="user_3"/>
         <!-- Disable content when printer not connected or klippy not ready -->
         <bind_state_if_not_eq subject="nav_buttons_enabled" state="disabled" ref_value="1"/>
         <!-- Left Column: tab rail + tab content. The rail takes the width the
@@ -468,6 +508,8 @@
           <lv_obj name="motion_tab_rail"
                   width="content" height="100%" style_min_width="52" style_pad_all="0" style_border_opa="0"
                   scrollable="false" flex_flow="column" style_pad_gap="#space_xs" style_flex_cross_place="center">
+            <bind_state_if cond="motion_micro eq 1" state="user_3"/>
+            <style name="rail_micro" selector="user_3"/>
             <zone_tab label_subject="motion_tab_label_0"
                       active_subject="motion_tab_active_0" tab_index="0" icon="cursor_move" layout="column"
                       cross_place="center" callback="on_motion_tab_clicked" selected_style="zone_tab_pill_selected"
@@ -546,6 +588,7 @@
                              all_homed="motion_all_homed" x_homed="motion_x_homed" y_homed="motion_y_homed"
                              xy_homed="motion_xy_homed" z_homed="motion_z_homed">
                 <bind_style_if_eq name="home_bar_band" subject="motion_in_side_band" ref_value="1"/>
+                <bind_flag_if cond="motion_micro eq 1" flag="hidden"/>
                 <event_cb trigger="size_changed" callback="on_motion_home_bar_size_changed"/>
               </home_axis_bar>
             </lv_obj>
@@ -562,15 +605,19 @@
                   width="100%" flex_grow="1" style_pad_all="0" style_border_opa="0" scrollable="false"
                   flex_flow="column" style_flex_main_place="space_evenly" style_flex_cross_place="center"
                   style_pad_gap="#space_sm">
+            <bind_state_if cond="motion_micro eq 1" state="user_3"/>
+            <style name="gap_micro" selector="user_3"/>
             <motion_jog_button name="z_up_large"
                                width="100%" jog="z_up_large" flex_grow="1" style_max_height="#button_height_lg"
                                stacked_subject="motion_z_keys_stacked" stacked_if_eq="1" style_pad_hor="#space_xxs"
+                               style_text_font="#motion_z_key_font"
                                icon="arrow_up" bind_icon="motion_z_up_icon" label="motion_z_up_outer_label">
               <bind_state_if_eq subject="motion_z_up_blocked" state="disabled" ref_value="1"/>
             </motion_jog_button>
             <motion_jog_button name="z_up_small"
                                width="100%" jog="z_up_small" flex_grow="1" style_max_height="#button_height_lg"
                                stacked_subject="motion_z_keys_stacked" stacked_if_eq="1" style_pad_hor="#space_xxs"
+                               style_text_font="#motion_z_key_font"
                                icon="arrow_up" bind_icon="motion_z_up_icon" label="motion_z_up_inner_label">
               <bind_state_if_eq subject="motion_z_up_blocked" state="disabled" ref_value="1"/>
             </motion_jog_button>
@@ -589,12 +636,14 @@
             <motion_jog_button name="z_down_small"
                                width="100%" jog="z_down_small" flex_grow="1" style_max_height="#button_height_lg"
                                stacked_subject="motion_z_keys_stacked" stacked_if_eq="1" style_pad_hor="#space_xxs"
+                               style_text_font="#motion_z_key_font"
                                icon="arrow_down" bind_icon="motion_z_down_icon" label="motion_z_down_inner_label">
               <bind_state_if_eq subject="motion_z_down_blocked" state="disabled" ref_value="1"/>
             </motion_jog_button>
             <motion_jog_button name="z_down_large"
                                width="100%" jog="z_down_large" flex_grow="1" style_max_height="#button_height_lg"
                                stacked_subject="motion_z_keys_stacked" stacked_if_eq="1" style_pad_hor="#space_xxs"
+                               style_text_font="#motion_z_key_font"
                                icon="arrow_down" bind_icon="motion_z_down_icon" label="motion_z_down_outer_label">
               <bind_state_if_eq subject="motion_z_down_blocked" state="disabled" ref_value="1"/>
             </motion_jog_button>

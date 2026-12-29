@@ -1,0 +1,163 @@
+# Creality Hi build. Replaces the upstream workflows, which build Ubuntu, macOS,
+# iOS and Android packages this repo does not use.
+#
+#   native: Ubuntu build + 240x320 screenshots of every main screen (artifact
+#           hi-screenshots), and the binary itself (artifact helix-screen-native).
+#   k2:     the ARM package the Hi runs (artifact helixscreen-k2), built in the
+#           upstream K2 toolchain image (the Hi shares the K2's armv7 userland).
+name: Hi build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: hi-build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: false
+      - uses: ./.github/actions/init-submodules
+      - uses: ./.github/actions/apt-prepare
+      - name: Install dependencies
+        run: |
+          helix-apt update
+          helix-apt install -y libsdl2-dev clang make python3 python3-venv npm libssl-dev \
+            pkg-config libfmt-dev libcairo2-dev libpango1.0-dev libpng-dev libjpeg-dev \
+            libnl-3-dev libnl-genl-3-dev libxml2-utils libusb-1.0-0-dev libsystemd-dev \
+            libbluetooth-dev libasound2-dev ccache
+      - name: Restore ccache
+        uses: actions/cache/restore@v5
+        with:
+          path: ~/.cache/ccache
+          key: hi-ccache-native-${{ github.sha }}
+          restore-keys: hi-ccache-native-
+      - name: Configure ccache
+        run: |
+          ccache --set-config=max_size=3G
+          ccache --set-config=compression=true
+          ccache -z
+      - name: Python venv
+        run: make venv-setup
+      - name: Build
+        timeout-minutes: 110
+        env:
+          CC: ccache clang
+          CXX: ccache clang++
+        run: make -j$(nproc) && ccache -s
+      - name: Save ccache
+        if: always()
+        uses: actions/cache/save@v5
+        with:
+          path: ~/.cache/ccache
+          key: hi-ccache-native-${{ github.sha }}
+      - name: Screenshots at 240x320
+        timeout-minutes: 20
+        run: scripts/hi-screenshots.sh hi-screenshots
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: hi-screenshots
+          path: hi-screenshots/
+          retention-days: 30
+      - uses: actions/upload-artifact@v7
+        with:
+          name: helix-screen-native
+          path: build/bin/helix-screen
+          retention-days: 14
+      - name: Publish screenshots and binary to the ci-native branch
+        if: always()
+        run: |
+          set -e
+          mkdir -p /tmp/pub && cp -r hi-screenshots /tmp/pub/ 2>/dev/null || true
+          if [ -f build/bin/helix-screen ]; then
+            strip -o /tmp/helix-screen build/bin/helix-screen
+            xz -T0 -6 -c /tmp/helix-screen > /tmp/pub/helix-screen.xz
+          fi
+          echo "${GITHUB_SHA}" > /tmp/pub/SOURCE_SHA
+          cd /tmp/pub && git init -q && git checkout -q -b ci-native
+          git config user.name "hi-build" && git config user.email "hi-build@users.noreply.github.com"
+          git add -A && git commit -q -m "Hi build output for ${GITHUB_SHA}"
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" ci-native
+
+  k2:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: false
+      - uses: ./.github/actions/init-submodules
+      - name: Add swap for the link
+        run: |
+          sudo fallocate -l 16G /swapfile-helix
+          sudo chmod 600 /swapfile-helix && sudo mkswap /swapfile-helix && sudo swapon /swapfile-helix
+      - uses: docker/setup-buildx-action@v4
+      - name: Restore ccache
+        uses: actions/cache/restore@v5
+        with:
+          path: /tmp/.ccache-k2
+          key: hi-ccache-k2-${{ github.sha }}
+          restore-keys: hi-ccache-k2-
+      - name: Configure ccache
+        run: |
+          mkdir -p /tmp/.ccache-k2
+          printf 'max_size = 2G\ncompression = true\n' > /tmp/.ccache-k2/ccache.conf
+      - name: K2 toolchain image
+        uses: nick-fields/retry@v4
+        with:
+          timeout_minutes: 45
+          max_attempts: 3
+          retry_wait_seconds: 120
+          command: |
+            docker buildx build --cache-from type=gha,scope=hi-toolchain-k2 \
+              --cache-to type=gha,mode=max,scope=hi-toolchain-k2 --load \
+              -t helixscreen/toolchain-k2 -f docker/Dockerfile.k2 docker/
+      - name: Cross-compile helix-verify and the app
+        timeout-minutes: 120
+        run: |
+          for goal in verify all; do
+            docker run --rm -v "${{ github.workspace }}":/src -v /tmp/.ccache-k2:/root/.cache/ccache \
+              -e CCACHE_DIR=/root/.cache/ccache -w /src helixscreen/toolchain-k2 \
+              make PLATFORM_TARGET=k2 HELIX_PACKAGING=1 SKIP_OPTIONAL_DEPS=1 -j$(nproc) $goal
+          done
+          sudo chown -R $(id -u):$(id -g) build/ /tmp/.ccache-k2
+      - name: Save ccache
+        if: always()
+        uses: actions/cache/save@v5
+        with:
+          path: /tmp/.ccache-k2
+          key: hi-ccache-k2-${{ github.sha }}
+      - name: Package
+        run: |
+          make venv-setup && make gen-all-images
+          mkdir -p verify-bins/helix-verify-k2
+          cp build/k2/bin/helix-verify verify-bins/helix-verify-k2/
+          scripts/helix-verify-pins.sh verify-bins > verify-pins.txt
+          make release-k2 HELIX_VERIFY_PINS=verify-pins.txt
+          cp releases/helixscreen-k2.zip releases/helixscreen-hi-1.2.zip
+          ls -l releases/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: helixscreen-hi-1.2
+          path: releases/helixscreen-hi-1.2.zip
+          retention-days: 30
+      - name: Publish the package to the ci-k2 branch
+        run: |
+          set -e
+          mkdir -p /tmp/pub && cp releases/helixscreen-hi-1.2.zip /tmp/pub/
+          echo "${GITHUB_SHA}" > /tmp/pub/SOURCE_SHA
+          cd /tmp/pub && git init -q && git checkout -q -b ci-k2
+          git config user.name "hi-build" && git config user.email "hi-build@users.noreply.github.com"
+          git add -A && git commit -q -m "Hi package for ${GITHUB_SHA}"
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" ci-k2

@@ -14,6 +14,8 @@
     <!-- Flex placement is bound, not inline: an inline one would outrank both. -->
     <style name="spool_card_start" flex_main_place="start" flex_cross_place="start"/>
     <style name="spool_card_centered" flex_main_place="center" flex_cross_place="center"/>
+    <!-- Micro: the text beside the spool wraps in the small font -->
+    <style name="spool_text_micro" text_font="#font_small"/>
     <!-- Manage: the bound compact style outranks the full one; the button's
          height is its content over a minimum. -->
     <style name="manage_full" min_height="#button_height" pad_left="#space_md" pad_right="#space_md"/>
@@ -113,10 +115,14 @@
                       bind_text="filament_external_spool_detail" clickable="false" event_bubble="true">
             <bind_flag_if_eq subject="filament_external_spool_assigned" flag="hidden" ref_value="0"/>
           </text_small>
-          <text_body name="external_spool_none_label" text="No spool assigned" clickable="false" event_bubble="true">
+          <text_body name="external_spool_none_label"
+                     width="100%" text="No spool assigned" long_mode="wrap" clickable="false" event_bubble="true">
+            <bind_state_if cond="ui_breakpoint eq 0" state="user_3"/>
+            <style name="spool_text_micro" selector="user_3"/>
             <bind_flag_if_eq subject="filament_external_spool_assigned" flag="hidden" ref_value="1"/>
           </text_body>
-          <text_small name="external_spool_assign_label" text="Tap to assign" clickable="false" event_bubble="true">
+          <text_small name="external_spool_assign_label"
+                      width="100%" text="Tap to assign" long_mode="wrap" clickable="false" event_bubble="true">
             <bind_flag_if_eq subject="filament_external_spool_assigned" flag="hidden" ref_value="1"/>
           </text_small>
         </lv_obj>

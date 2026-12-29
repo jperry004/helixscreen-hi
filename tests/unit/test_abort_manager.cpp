@@ -370,6 +370,40 @@ TEST_CASE_METHOD(AbortManagerTestFixture, "MoonrakerJobAPI: cancel_print timeout
     CHECK(client.last_send_timeout_ms() == MoonrakerJobAPI::kCancelInPrintStartTimeoutMs);
 }
 
+// A cancel macro may only pause at the first press. Then the screen must keep
+// Cancel and Resume, not show the print as canceled with Reprint.
+TEST_CASE_METHOD(AbortManagerTestFixture, "AbortManager: a cancel that only pauses is not the end",
+                 "[abort][cancel]") {
+    auto& m = AbortManager::instance();
+    // The pause can be reported before or after the reply to the cancel
+    for (bool pause_first : {true, false}) {
+        CAPTURE(pause_first);
+        AbortManagerTestAccess::reset(m);
+        PrinterState state;
+        state.init_subjects(false);
+        state.update_from_status({{"print_stats", {{"state", "printing"}}}});
+        m.init(nullptr, &state);
+        helix::ScopeExit reset_manager([&m] { AbortManagerTestAccess::reset(m); });
+
+        m.start_abort();
+        AbortManagerTestAccess::on_probe_response(m);
+        if (pause_first) {
+            state.update_from_status({{"print_stats", {{"state", "paused"}}}});
+        }
+        AbortManagerTestAccess::on_cancel_success(m);
+        CHECK(print_outcome(state) == (pause_first ? PrintOutcome::NONE : PrintOutcome::CANCELLED));
+        state.update_from_status({{"print_stats", {{"state", "paused"}}}});
+        CHECK(print_outcome(state) == PrintOutcome::NONE);
+
+        // The second cancel ends it
+        m.start_abort();
+        AbortManagerTestAccess::on_probe_response(m);
+        state.update_from_status({{"print_stats", {{"state", "cancelled"}}}});
+        CHECK(m.get_state() == AbortManager::State::COMPLETE);
+        CHECK(print_outcome(state) == PrintOutcome::CANCELLED);
+    }
+}
+
 TEST_CASE_METHOD(AbortManagerTestFixture,
                  "AbortManager: the print state ends a sent cancel only when the job is over",
                  "[abort][cancel][state_observer]") {

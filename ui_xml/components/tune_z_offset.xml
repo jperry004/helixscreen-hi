@@ -50,8 +50,8 @@
     <lv_obj name="z_controls"
             width="100%" height="content" style_pad_all="0" style_bg_opa="0" style_border_width="0" flex_flow="column"
             style_pad_gap="#space_xs" scrollable="false">
-      <if cond="ui_is_portrait eq 1">
-        <!-- Portrait: four step chips beside a fixed-width tape would be
+      <if cond="ui_is_portrait eq 1 or ui_breakpoint eq 0">
+        <!-- Portrait, and micro landscape (Creality Hi, 320x240): four step chips beside a fixed-width tape would be
            ~14px each at 272x480, so the tape shares its row with the Raise /
            Lower pair only, and the steps get a full-width row below. The pair
            is the step chips' height: here it sets the row's height, and it

@@ -91,6 +91,7 @@ CalloutLayout CalloutPresenter::apply(const Parts& parts, const ImageRegions* re
     if (has_row && config.offer_row) {
         in.row.w = lv_obj_get_content_width(lv_obj_get_parent(parts.row));
         in.row.gap = config.row_gap;
+        in.row.picture_may_shrink = config.row_shrinks_picture;
         in.row.taken =
             lv_obj_is_hidden(parts.row) ? 0 : lv_obj_get_height(parts.row) + config.row_gap;
     }

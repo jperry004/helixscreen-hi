@@ -13,6 +13,11 @@
          (the default) always stacks them. -->
     <prop name="across" type="string" default=""/>
   </api>
+  <subjects>
+    <!-- Creality Hi build: portrait above 240x320, where the Filament panel's
+         heaters share a row; at 240x320 they stack. -->
+    <subject_expr name="heater_rows_portrait_wide" expr="ui_is_portrait eq 1 and ui_breakpoint gt 0"/>
+  </subjects>
   <styles>
     <!-- Styles, not inline attributes, so the bound one can outrank the static one. -->
     <style name="heater_rows_stacked" flex_flow="column" layout="flex"/>

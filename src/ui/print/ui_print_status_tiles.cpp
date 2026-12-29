@@ -925,6 +925,14 @@ void PrintStatusTiles::update_now() {
     parts.row = w.row;
     parts.layer = w.layer;
     cfg.offer_row = row_below_offered();
+    // Creality Hi build: at 240x320 the chips take the row under both tiles even where
+    // the picture gives up some height for it, instead of overlapping on the picture.
+    {
+        lv_subject_t* bp = lv_xml_get_subject(nullptr, helix::kBreakpointSubjectName);
+        lv_subject_t* portrait = lv_xml_get_subject(nullptr, "ui_is_portrait");
+        cfg.row_shrinks_picture =
+            bp && portrait && lv_subject_get_int(bp) == 0 && lv_subject_get_int(portrait) == 1;
+    }
     if (parts.row && lv_obj_get_parent(parts.row)) {
         cfg.row_gap = lv_obj_get_style_pad_row(lv_obj_get_parent(parts.row), LV_PART_MAIN);
     }

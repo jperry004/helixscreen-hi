@@ -9,6 +9,17 @@
      tall, so the Operations card below keeps its room. Instantiated by both
      orientation branches of filament_panel.xml. -->
 <component>
+  <subjects>
+    <!-- Creality Hi build: 240x320 (micro portrait). Shared by the filament panel's cards. -->
+    <subject_expr name="filament_hi" expr="ui_breakpoint eq 0 and ui_is_portrait eq 1"/>
+  </subjects>
+  <styles>
+    <!-- 240x320: the presets wrap two to a row so their names are not cut. -->
+    <style name="preset_row_hi_state" flex_flow="row_wrap" pad_row="#space_xs"/>
+    <style name="preset_btn_hi" min_width="46%"/>
+    <!-- Micro landscape: the heading row gives its height to the Operations card below -->
+    <style name="cooldown_micro" height="#button_height_sm" pad_hor="#space_xs"/>
+  </styles>
   <view name="material_group"
         extends="ui_card" width="100%" height="content" flex_flow="column" style_radius="#border_radius"
         style_pad_all="#space_sm" style_pad_gap="#space_sm" scrollable="false">
@@ -17,11 +28,18 @@
             scrollable="false" clickable="false">
       <icon src="palette" size="sm" variant="primary"/>
       <text_small text="Material"
-                  flex_grow="1" text_transform="uppercase" style_translate_y="2" style_text_color="#text"/>
+                  flex_grow="1" text_transform="uppercase" style_translate_y="2" style_text_color="#text">
+        <bind_flag_if cond="ui_breakpoint eq 0 and ui_is_portrait eq 0" flag="hidden"/>
+      </text_small>
+      <text_small text="Material" flex_grow="1" style_translate_y="2" style_text_color="#text" hidden="true">
+        <bind_flag_if cond="ui_breakpoint ge 1 or ui_is_portrait eq 1" flag="hidden"/>
+      </text_small>
       <if cond="ui_is_portrait eq 1 or ui_breakpoint le 1">
         <ui_button name="btn_cooldown"
                    width="content" height="#touch_target_min" style_pad_hor="#space_sm" icon="cooldown" text="Cool Down">
           <style name="styles.heater_off"/>
+          <bind_state_if cond="ui_breakpoint eq 0 and ui_is_portrait eq 0" state="user_3"/>
+          <style name="cooldown_micro" selector="user_3"/>
           <bind_state_if_eq subject="filament_nozzle_heating" state="disabled" ref_value="0"/>
           <event_cb trigger="clicked" callback="on_filament_cooldown"/>
         </ui_button>
@@ -33,16 +51,22 @@
       <lv_obj name="spool_preset_row"
               width="100%" height="content" style_pad_all="0" scrollable="false" flex_flow="row"
               style_pad_gap="#space_xs">
+        <bind_state_if cond="filament_hi eq 1" state="user_4"/>
+        <style name="preset_row_hi_state" selector="user_4"/>
         <filament_preset_button name="preset_pla" slot="0" callback="on_filament_preset_pla">
+          <bind_style_if cond="filament_hi eq 1" name="preset_btn_hi"/>
           <event_cb trigger="long_pressed" callback="on_filament_preset_pla_hold"/>
         </filament_preset_button>
         <filament_preset_button name="preset_petg" slot="1" callback="on_filament_preset_petg">
+          <bind_style_if cond="filament_hi eq 1" name="preset_btn_hi"/>
           <event_cb trigger="long_pressed" callback="on_filament_preset_petg_hold"/>
         </filament_preset_button>
         <filament_preset_button name="preset_abs" slot="2" callback="on_filament_preset_abs">
+          <bind_style_if cond="filament_hi eq 1" name="preset_btn_hi"/>
           <event_cb trigger="long_pressed" callback="on_filament_preset_abs_hold"/>
         </filament_preset_button>
         <filament_preset_button name="preset_tpu" slot="3" callback="on_filament_preset_tpu">
+          <bind_style_if cond="filament_hi eq 1" name="preset_btn_hi"/>
           <event_cb trigger="long_pressed" callback="on_filament_preset_tpu_hold"/>
         </filament_preset_button>
         <filament_spool_preset_button/>

@@ -1886,6 +1886,69 @@
   },
   "variants": {
     "_comment": "Per-layout tables. Notifications sit in the top-right corner of every one. Slots whose cells may come up empty sit beside a declared gap or at an edge, so a printer with less hardware shows one calm empty block rather than a hole between two tiles.",
+    "micro_portrait": {
+      "_comment": "MICRO_PORTRAIT (Creality Hi build, 240x320 on a 6x8 grid). Top half: Print Status, which is the Redo last print button while idle and the print's progress while printing. Bottom half: the portrait table's own first band, the printer image beside the nozzle and bed readouts.",
+      "anchors": [
+        {
+          "id": "print_status",
+          "placements": {
+            "micro": {
+              "col": 0,
+              "row": 0,
+              "colspan": 6,
+              "rowspan": 4
+            }
+          }
+        },
+        {
+          "id": "printer_image",
+          "placements": {
+            "micro": {
+              "col": 0,
+              "row": 4,
+              "colspan": 4,
+              "rowspan": 4
+            }
+          }
+        },
+        {
+          "id": "temperature",
+          "placements": {
+            "micro": {
+              "col": 4,
+              "row": 4,
+              "colspan": 2,
+              "rowspan": 2
+            }
+          }
+        },
+        {
+          "id": "bed_temperature",
+          "placements": {
+            "micro": {
+              "col": 4,
+              "row": 6,
+              "colspan": 2,
+              "rowspan": 2
+            }
+          }
+        }
+      ],
+      "disabled": {
+        "micro": [
+          "led",
+          "fan_stack",
+          "filament",
+          "notifications",
+          "temp_graph",
+          "ams",
+          "tips"
+        ]
+      },
+      "gaps": {
+        "micro": []
+      }
+    },
     "ultrawide": {
       "_comment": "ULTRAWIDE (1480x320 -> 36x8 tracks, 1920x440 -> 46x10, 1920x480 -> 30x8, 2560x720 -> 34x10). Two bands. Top: the printer image at the left, a deliberate empty span, then the readout cluster at the right edge with notifications in the corner; its slot cells fill from the right so any left unfilled join the empty span. Bottom: print status on the left half, the temperature graph on the right half. Tiny, small, medium and xlarge are authored: micro falls back to tiny; medium (1920x480) and xlarge (2560x720) get their own placements because their 60px and 72px track edges make coarser grids than small's.",
       "anchors": [
