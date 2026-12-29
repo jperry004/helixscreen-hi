@@ -18,12 +18,16 @@
          its content height and a Cell's picture takes the rest. -->
     <style name="ps_main_grow" flex_grow="1"/>
     <style name="ps_main_content" flex_grow="0"/>
+    <!-- Creality Hi build, micro: the last print is a button of its own over the
+         Load / Unload / Motors Off row -->
+    <style name="ps_redo" bg_color="#elevated_bg" bg_opa="255" radius="#border_radius" pad_all="#space_xs"/>
   </styles>
   <view extends="ui_card"
         width="100%" height="100%" clickable="true" style_pad_all="#space_sm" flex_flow="column"
         style_pad_gap="#space_xs" scrollable="false">
     <bind_state_if_not_eq subject="printer_connection_state" state="disabled" ref_value="2"/>
-    <event_cb trigger="clicked" callback="print_card_clicked_cb"/>
+    <!-- The tap that starts the last print again sits on ps_idle_main, not on the
+         card: every child here bubbles, so a tap on Load would start a print. -->
 
     <!-- IDLE -->
     <lv_obj name="ps_idle"
@@ -55,8 +59,12 @@
         <bind_flag_if cond="${inst}_tile_show_thumb eq 0 or ${inst}_tile_rung ne 3" flag="hidden"/>
       </lv_image>
       <lv_obj name="ps_idle_main"
-              width="100%" height="content" style_pad_all="0" flex_flow="row" style_pad_gap="#space_sm"
-              style_flex_cross_place="center" scrollable="false" clickable="false" event_bubble="true">
+              width="100%" height="content" flex_flow="row" style_pad_gap="#space_sm" style_flex_cross_place="center"
+              style_flex_track_place="center" scrollable="false" clickable="true">
+        <style name="ps_redo"/>
+        <style name="styles.press_wash" selector="pressed"/>
+        <bind_state_if_not_eq subject="printer_connection_state" state="disabled" ref_value="2"/>
+        <event_cb trigger="clicked" callback="print_card_clicked_cb"/>
         <bind_flag_if_eq subject="${inst}_tile_rung" flag="hidden" ref_value="0"/>
         <bind_style name="ps_main_grow" subject="${inst}_tile_rung" ref_value="4"/>
         <bind_style name="ps_main_content" subject="${inst}_tile_rung" ref_value="3"/>
@@ -68,6 +76,7 @@
         <lv_obj name="ps_idle_text"
                 height="content" flex_grow="1" style_pad_all="0" flex_flow="column" style_pad_gap="#space_xxs"
                 scrollable="false" clickable="false" event_bubble="true">
+          <text_heading text="Print again" style_text_color="#primary" clickable="false" event_bubble="true"/>
           <text_body name="ps_idle_name"
                      width="100%" bind_text="print_status_idle_filename" long_mode="dots" clickable="false"
                      event_bubble="true"/>
@@ -77,6 +86,37 @@
             <bind_flag_if_eq subject="${inst}_tile_show_detail" flag="hidden" ref_value="0"/>
           </text_small>
         </lv_obj>
+        <!-- Any other file -->
+        <ui_button name="ps_other_file_btn"
+                   width="44" height="100%" style_pad_all="0" variant="ghost" icon="folder" icon_size="lg">
+          <event_cb trigger="clicked" callback="library_files_cb"/>
+        </ui_button>
+      </lv_obj>
+      <!-- Creality Hi build, micro: what is used most, as big as the tile allows -->
+      <lv_obj name="ps_idle_hi_row"
+              width="100%" height="50%" style_pad_all="0" flex_flow="row" style_pad_gap="#space_xs" scrollable="false"
+              clickable="true" hidden="true">
+        <bind_flag_if cond="ui_breakpoint ge 1" flag="hidden"/>
+        <ui_button name="ps_load_btn"
+                   width="0" height="100%" flex_grow="1" style_pad_hor="#space_xxs" icon="arrow_down" icon_size="lg"
+                   icon_position="top" text="Load" style_text_font="#font_heading" bind_op_state="filament_op_load_state">
+          <bind_state_if_eq subject="nav_buttons_enabled" state="disabled" ref_value="0"/>
+          <bind_state_if_eq subject="filament_operation_in_progress" state="disabled" ref_value="1"/>
+          <event_cb trigger="clicked" callback="on_filament_load"/>
+        </ui_button>
+        <ui_button name="ps_unload_btn"
+                   width="0" height="100%" flex_grow="1" style_pad_hor="#space_xxs" icon="arrow_up" icon_size="lg"
+                   icon_position="top" text="Unload" style_text_font="#font_heading" bind_op_state="filament_op_unload_state">
+          <bind_state_if_eq subject="nav_buttons_enabled" state="disabled" ref_value="0"/>
+          <bind_state_if_eq subject="filament_operation_in_progress" state="disabled" ref_value="1"/>
+          <event_cb trigger="clicked" callback="on_filament_unload"/>
+        </ui_button>
+        <ui_button name="ps_motors_btn"
+                   width="0" height="100%" flex_grow="1" style_pad_hor="#space_xxs" icon="engine_off" icon_size="lg"
+                   icon_position="top" text="Motors Off" style_text_font="#font_heading" moves_machine="true">
+          <bind_state_if cond="motors_enabled eq 0" state="disabled"/>
+          <event_cb trigger="clicked" callback="on_calibration_motors"/>
+        </ui_button>
       </lv_obj>
       <!-- Creality Hi build: the idle tile is one Redo last print button (tap the
            card), so the Print Files / Reprint row is not shown. -->
@@ -106,8 +146,10 @@
          The slot keeps its place in the column; the <if> is its only child because
          a rebuilt branch is appended at the end of its parent. -->
     <lv_obj name="ps_active_slot"
-            width="100%" flex_grow="1" style_pad_all="0" scrollable="false" clickable="false" event_bubble="true">
+            width="100%" flex_grow="1" style_pad_all="0" scrollable="false" clickable="true">
       <bind_flag_if_eq subject="${inst}_tile_active" flag="hidden" ref_value="0"/>
+      <bind_state_if_not_eq subject="printer_connection_state" state="disabled" ref_value="2"/>
+      <event_cb trigger="clicked" callback="print_card_clicked_cb"/>
       <if cond="${inst}_tile_active eq 1">
         <lv_obj name="ps_active"
                 width="100%" height="100%" style_pad_all="0" flex_flow="column" style_pad_gap="#space_xs"

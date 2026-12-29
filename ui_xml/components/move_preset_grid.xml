@@ -34,7 +34,7 @@
       <lv_obj name="preset_row_rear"
               width="100%" height="0" flex_grow="1" style_pad_all="0" style_border_opa="0" scrollable="false"
               flex_flow="row" style_pad_gap="#space_xs">
-        <ui_button name="preset_rear_left" width="0" height="100%" text="Rear Left" flex_grow="1" moves_machine="true">
+        <ui_button name="preset_rear_left" width="0" height="100%" text="Rear Left" style_text_font="#motion_z_key_font" flex_grow="1" moves_machine="true">
           <style name="preset_rim"/>
           <bind_state_if_eq subject="nav_buttons_enabled" state="disabled" ref_value="0"/>
           <bind_state_if_eq subject="idle_timeout_printing" state="disabled" ref_value="1"/>
@@ -48,7 +48,7 @@
           <bind_state_if cond="motion_x_homed eq 0 or motion_y_homed eq 0 or motion_z_homed eq 0" state="disabled"/>
           <event_cb trigger="clicked" callback="on_motion_preset_clicked" user_data="rear"/>
         </ui_button>
-        <ui_button name="preset_rear_right" width="0" height="100%" text="Rear Right" flex_grow="1" moves_machine="true">
+        <ui_button name="preset_rear_right" width="0" height="100%" text="Rear Right" style_text_font="#motion_z_key_font" flex_grow="1" moves_machine="true">
           <style name="preset_rim"/>
           <bind_state_if_eq subject="nav_buttons_enabled" state="disabled" ref_value="0"/>
           <bind_state_if_eq subject="idle_timeout_printing" state="disabled" ref_value="1"/>
@@ -86,7 +86,7 @@
       <lv_obj name="preset_row_front"
               width="100%" height="0" flex_grow="1" style_pad_all="0" style_border_opa="0" scrollable="false"
               flex_flow="row" style_pad_gap="#space_xs">
-        <ui_button name="preset_front_left" width="0" height="100%" text="Front Left" flex_grow="1" moves_machine="true">
+        <ui_button name="preset_front_left" width="0" height="100%" text="Front Left" style_text_font="#motion_z_key_font" flex_grow="1" moves_machine="true">
           <style name="preset_rim"/>
           <bind_state_if_eq subject="nav_buttons_enabled" state="disabled" ref_value="0"/>
           <bind_state_if_eq subject="idle_timeout_printing" state="disabled" ref_value="1"/>
@@ -101,7 +101,7 @@
           <event_cb trigger="clicked" callback="on_motion_preset_clicked" user_data="front"/>
         </ui_button>
         <ui_button name="preset_front_right"
-                   width="0" height="100%" text="Front Right" flex_grow="1" moves_machine="true">
+                   width="0" height="100%" text="Front Right" style_text_font="#motion_z_key_font" flex_grow="1" moves_machine="true">
           <style name="preset_rim"/>
           <bind_state_if_eq subject="nav_buttons_enabled" state="disabled" ref_value="0"/>
           <bind_state_if_eq subject="idle_timeout_printing" state="disabled" ref_value="1"/>
@@ -123,7 +123,7 @@
         <event_cb trigger="clicked" callback="on_motion_park_clicked"/>
       </ui_button>
       <ui_button name="move_motors_off"
-                 width="0" height="#button_height" text="Motors Off" icon="power" variant="outline" flex_grow="1"
+                 width="0" height="#button_height" text="Motors Off" style_text_font="#motion_z_key_font" icon="power" variant="outline" flex_grow="1"
                  moves_machine="true">
         <bind_state_if_eq subject="nav_buttons_enabled" state="disabled" ref_value="0"/>
         <event_cb trigger="clicked" callback="on_motion_motors_off_clicked"/>
