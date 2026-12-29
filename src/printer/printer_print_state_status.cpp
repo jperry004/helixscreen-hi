@@ -187,6 +187,11 @@ bool PrinterPrintState::apply_print_job_state(const nlohmann::json& status,
             spdlog::info("[PrinterPrintState] Print error - setting outcome=ERROR");
             lv_subject_set_int(&print_outcome_, static_cast<int>(PrintOutcome::ERROR));
             freeze_progress_display(false);
+        } else if (new_state == PrintJobState::PAUSED && current_outcome != PrintOutcome::NONE) {
+            // A cancel that only paused, reported after AbortManager called it canceled
+            spdlog::debug("[PrinterPrintState] Paused, so not over - clearing outcome");
+            lv_subject_set_int(&print_outcome_, static_cast<int>(PrintOutcome::NONE));
+            unfreeze_progress_display();
         }
         // RAW_PRINT_STATE_OK: this runs INSIDE the wire-state handler,
         // one statement before publish_lifecycle_state() derives the
