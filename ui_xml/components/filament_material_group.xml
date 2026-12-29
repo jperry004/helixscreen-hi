@@ -17,6 +17,8 @@
     <!-- 240x320: the presets wrap two to a row so their names are not cut. -->
     <style name="preset_row_hi_state" flex_flow="row_wrap" pad_row="#space_xs"/>
     <style name="preset_btn_hi" min_width="46%"/>
+    <!-- Micro landscape: the heading row gives its height to the Operations card below -->
+    <style name="cooldown_micro" height="#button_height_sm" pad_hor="#space_xs"/>
   </styles>
   <view name="material_group"
         extends="ui_card" width="100%" height="content" flex_flow="column" style_radius="#border_radius"
@@ -26,11 +28,18 @@
             scrollable="false" clickable="false">
       <icon src="palette" size="sm" variant="primary"/>
       <text_small text="Material"
-                  flex_grow="1" text_transform="uppercase" style_translate_y="2" style_text_color="#text"/>
+                  flex_grow="1" text_transform="uppercase" style_translate_y="2" style_text_color="#text">
+        <bind_flag_if cond="ui_breakpoint eq 0 and ui_is_portrait eq 0" flag="hidden"/>
+      </text_small>
+      <text_small text="Material" flex_grow="1" style_translate_y="2" style_text_color="#text" hidden="true">
+        <bind_flag_if cond="ui_breakpoint ge 1 or ui_is_portrait eq 1" flag="hidden"/>
+      </text_small>
       <if cond="ui_is_portrait eq 1 or ui_breakpoint le 1">
         <ui_button name="btn_cooldown"
                    width="content" height="#touch_target_min" style_pad_hor="#space_sm" icon="cooldown" text="Cool Down">
           <style name="styles.heater_off"/>
+          <bind_state_if cond="ui_breakpoint eq 0 and ui_is_portrait eq 0" state="user_3"/>
+          <style name="cooldown_micro" selector="user_3"/>
           <bind_state_if_eq subject="filament_nozzle_heating" state="disabled" ref_value="0"/>
           <event_cb trigger="clicked" callback="on_filament_cooldown"/>
         </ui_button>

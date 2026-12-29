@@ -23,6 +23,13 @@
     <px name="filament_landscape_row_h_large" value="72"/>
     <px name="filament_landscape_row_h_xlarge" value="80"/>
     <px name="filament_landscape_row_h_xxlarge" value="96"/>
+    <!-- The extrude speed's height in the landscape Operations heading: a touch
+         target, less at micro, where the card holds three rows of buttons. -->
+    <px name="filament_landscape_length_h_micro" value="26"/>
+    <px name="filament_landscape_length_h_tiny" value="40"/>
+    <px name="filament_landscape_length_h_small" value="48"/>
+    <px name="filament_landscape_length_h_medium" value="48"/>
+    <px name="filament_landscape_length_h_large" value="48"/>
     <!-- The lane bars' width in the portrait Operations header, beside its chevron and Pick up. -->
     <px name="filament_header_lanes_w_small" value="80"/>
     <px name="filament_header_lanes_w_medium" value="96"/>
@@ -169,7 +176,7 @@
                    left column's bottom and its rows grow into bigger targets. -->
               <filament_operations_group name="filament_operations_group"
                                          height="0" flex_grow="1" row_height="#filament_landscape_row_h"
-                                         length_height="#filament_portrait_length_h"/>
+                                         length_height="#filament_landscape_length_h"/>
             </lv_obj>
           </lv_obj>
         </lv_obj>

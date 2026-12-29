@@ -24,6 +24,9 @@
          content height: a grow item in a content-height column gets none. -->
     <style name="sf_half" flex_grow="1"/>
     <style name="sf_whole" flex_grow="0"/>
+    <!-- Micro landscape (Creality Hi, 320x240): half the width holds the name and the
+         percent; the reading in units gives way. -->
+    <style name="sf_name_micro" max_width="50%"/>
   </styles>
   <view name="speed_flow_row"
         extends="lv_obj" width="100%" height="content" style_pad_all="0" style_bg_opa="0" style_border_width="0"
@@ -42,12 +45,17 @@
               style_flex_cross_place="center" style_pad_gap="#space_sm" clickable="true" style_radius="#border_radius">
         <style name="styles.press_wash" selector="pressed"/>
         <event_cb trigger="clicked" callback="on_tune_units_toggle"/>
-        <text_small text="Speed" style_max_width="25%" long_mode="dots" clickable="false" event_bubble="true"/>
+        <text_small text="Speed" style_max_width="25%" long_mode="dots" clickable="false" event_bubble="true">
+          <bind_state_if cond="ui_breakpoint eq 0 and ui_is_portrait eq 0" state="user_3"/>
+          <style name="sf_name_micro" selector="user_3"/>
+        </text_small>
         <text_heading name="speed_display" bind_text="tune_speed_display" clickable="false" event_bubble="true"/>
         <lv_obj height="1" flex_grow="1" style_pad_all="0" scrollable="false" clickable="false" event_bubble="true"/>
         <text_small name="actual_speed_display"
                     bind_text="tune_actual_speed_display" style_text_color="#text_muted" clickable="false"
-                    event_bubble="true"/>
+                    event_bubble="true">
+          <bind_flag_if cond="ui_breakpoint eq 0 and ui_is_portrait eq 0" flag="hidden"/>
+        </text_small>
         <icon src="swap_horizontal" size="xs" variant="secondary" clickable="false" event_bubble="true"/>
       </lv_obj>
       <lv_obj width="100%"
@@ -77,12 +85,17 @@
               style_flex_cross_place="center" style_pad_gap="#space_sm" clickable="true" style_radius="#border_radius">
         <style name="styles.press_wash" selector="pressed"/>
         <event_cb trigger="clicked" callback="on_tune_units_toggle"/>
-        <text_small text="Flow Rate" style_max_width="32%" long_mode="dots" clickable="false" event_bubble="true"/>
+        <text_small text="Flow Rate" style_max_width="32%" long_mode="dots" clickable="false" event_bubble="true">
+          <bind_state_if cond="ui_breakpoint eq 0 and ui_is_portrait eq 0" state="user_3"/>
+          <style name="sf_name_micro" selector="user_3"/>
+        </text_small>
         <text_heading name="flow_display" bind_text="tune_flow_display" clickable="false" event_bubble="true"/>
         <lv_obj height="1" flex_grow="1" style_pad_all="0" scrollable="false" clickable="false" event_bubble="true"/>
         <text_small name="actual_flow_display"
                     bind_text="tune_actual_flow_display" style_text_color="#text_muted" clickable="false"
-                    event_bubble="true"/>
+                    event_bubble="true">
+          <bind_flag_if cond="ui_breakpoint eq 0 and ui_is_portrait eq 0" flag="hidden"/>
+        </text_small>
         <icon src="swap_horizontal" size="xs" variant="secondary" clickable="false" event_bubble="true"/>
       </lv_obj>
       <lv_obj width="100%"

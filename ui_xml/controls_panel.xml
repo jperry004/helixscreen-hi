@@ -60,6 +60,9 @@
     <style name="gap_micro" pad_gap="#space_xs"/>
     <style name="top_row_micro" height="50%" pad_gap="#space_xs"/>
     <style name="card_micro" pad_all="#space_xs"/>
+    <!-- Three cards share a 320 wide screen (Creality Hi), so the readings take the small font -->
+    <style name="reading_micro" text_font="#font_small"/>
+    <style name="zoffset_row_micro" margin_top="0"/>
     <style name="temps_card_micro" pad_all="#space_xs" pad_gap="#space_md" flex_main_place="start"/>
     <style name="cooling_card_micro" pad_all="#space_xs" pad_gap="0"/>
     <style name="calib_card_micro" pad_all="#space_xs" border_width="0" flex_grow="2"/>
@@ -174,8 +177,13 @@
                       height="content" style_pad_all="0" scrollable="false" flex_flow="row"
                       style_flex_cross_place="center" style_pad_gap="#space_xs" clickable="false">
                 <text_muted width="content" text="X:"/>
-                <text_body name="pos_x" bind_text="controls_pos_x" flex_grow="1" style_text_align="right"/>
+                <text_body name="pos_x" bind_text="controls_pos_x" flex_grow="1" style_text_align="right">
+                  <bind_state_if cond="controls_micro eq 1" state="user_3"/>
+                  <style name="reading_micro" selector="user_3"/>
+                </text_body>
+                <!-- The Home buttons below turn green per axis, so the dot goes where the reading needs the width -->
                 <lv_obj width="10" height="10" style_radius="9999" style_margin_left="#space_xs" clickable="false">
+                  <bind_flag_if cond="controls_micro eq 1" flag="hidden"/>
                   <bind_style name="indicator_homed" subject="x_homed" ref_value="1"/>
                   <bind_style name="indicator_unhomed" subject="x_homed" ref_value="0"/>
                 </lv_obj>
@@ -185,8 +193,13 @@
                       height="content" style_pad_all="0" scrollable="false" flex_flow="row"
                       style_flex_cross_place="center" style_pad_gap="#space_xs" clickable="false">
                 <text_muted width="content" text="Y:"/>
-                <text_body name="pos_y" bind_text="controls_pos_y" flex_grow="1" style_text_align="right"/>
+                <text_body name="pos_y" bind_text="controls_pos_y" flex_grow="1" style_text_align="right">
+                  <bind_state_if cond="controls_micro eq 1" state="user_3"/>
+                  <style name="reading_micro" selector="user_3"/>
+                </text_body>
+                <!-- The Home buttons below turn green per axis, so the dot goes where the reading needs the width -->
                 <lv_obj width="10" height="10" style_radius="9999" style_margin_left="#space_xs" clickable="false">
+                  <bind_flag_if cond="controls_micro eq 1" flag="hidden"/>
                   <bind_style name="indicator_homed" subject="y_homed" ref_value="1"/>
                   <bind_style name="indicator_unhomed" subject="y_homed" ref_value="0"/>
                 </lv_obj>
@@ -196,8 +209,13 @@
                       height="content" style_pad_all="0" scrollable="false" flex_flow="row"
                       style_flex_cross_place="center" style_pad_gap="#space_xs" clickable="false">
                 <text_muted width="content" text="Z:"/>
-                <text_body name="pos_z" bind_text="controls_pos_z" flex_grow="1" style_text_align="right"/>
+                <text_body name="pos_z" bind_text="controls_pos_z" flex_grow="1" style_text_align="right">
+                  <bind_state_if cond="controls_micro eq 1" state="user_3"/>
+                  <style name="reading_micro" selector="user_3"/>
+                </text_body>
+                <!-- The Home buttons below turn green per axis, so the dot goes where the reading needs the width -->
                 <lv_obj width="10" height="10" style_radius="9999" style_margin_left="#space_xs" clickable="false">
+                  <bind_flag_if cond="controls_micro eq 1" flag="hidden"/>
                   <bind_style name="indicator_homed" subject="z_homed" ref_value="1"/>
                   <bind_style name="indicator_unhomed" subject="z_homed" ref_value="0"/>
                 </lv_obj>
@@ -207,6 +225,8 @@
                       width="100%" flex_flow="row" style_flex_cross_place="center" style_pad_gap="#space_xs"
                       style_margin_top="#space_sm" clickable="true" scrollable="false" style_radius="#border_radius">
                 <style name="styles.press_wash" selector="pressed"/>
+                <bind_state_if cond="controls_micro eq 1" state="user_3"/>
+                <style name="zoffset_row_micro" selector="user_3"/>
                 <event_cb trigger="clicked" callback="on_zoffset_tune"/>
                 <!-- A half-width portrait card fits the full reading only beside the short label -->
                 <text_muted width="content" text="Z-Offset:">
@@ -215,8 +235,13 @@
                 <text_muted width="content" text="Z-Off:" hidden="true">
                   <bind_flag_if cond="controls_micro eq 0 and ui_is_portrait eq 0" flag="hidden"/>
                 </text_muted>
-                <text_body bind_text="controls_z_offset" flex_grow="1" style_text_align="right"/>
-                <icon src="chevron_right" size="xs" variant="secondary"/>
+                <text_body bind_text="controls_z_offset" flex_grow="1" style_text_align="right">
+                  <bind_state_if cond="controls_micro eq 1" state="user_3"/>
+                  <style name="reading_micro" selector="user_3"/>
+                </text_body>
+                <icon src="chevron_right" size="xs" variant="secondary">
+                  <bind_flag_if cond="controls_micro eq 1" flag="hidden"/>
+                </icon>
               </lv_obj>
             </lv_obj>
             <!-- Save Z-Offset button. z_offset_save_available is the whole rule -
@@ -360,7 +385,7 @@
                     style_pad_gap="#space_sm" scrollable="false" clickable="false" hidden="true">
               <bind_flag_if cond="controls_micro eq 0" flag="hidden"/>
               <icon src="thermometer" size="sm" variant="secondary"/>
-              <text_small text="Temperatures" flex_grow="1" style_translate_y="2" style_text_color="#text">
+              <text_small text="Temperature" flex_grow="1" style_translate_y="2" style_text_color="#text">
                 <bind_flag_if_eq subject="target_tool_multi_head" flag="hidden" ref_value="1"/>
               </text_small>
               <lv_obj width="0" height="1" flex_grow="1" style_pad_all="0" scrollable="false" hidden="true">

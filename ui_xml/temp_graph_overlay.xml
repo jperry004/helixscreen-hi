@@ -58,6 +58,8 @@
          and the picker pills fit; the pair still sums to 99% like 66+33,
          leaving the row's gap room. -->
     <style name="tg_graph_two_col_tiny" width="61%"/>
+    <!-- Micro landscape (Creality Hi, 320x240): half each, so three presets keep their names. -->
+    <style name="tg_graph_two_col_micro" width="50%"/>
     <!-- graph_outer container axis (ui_is_portrait). No min_height floor —
          flex_grow gives the graph whatever's left after the strip claims
          content height, so the tightest portrait target (272x480: ~180px
@@ -76,6 +78,8 @@
          twin must carry everything its sibling does). -->
     <style name="tg_strip_landscape_tiny"
            width="38%" height="100%" layout="flex" flex_flow="column" flex_main_place="start" flex_cross_place="center"/>
+    <style name="tg_strip_landscape_micro"
+           width="49%" height="100%" layout="flex" flex_flow="column" flex_main_place="start" flex_cross_place="center"/>
     <style name="tg_strip_portrait"
            width="100%" height="content" layout="flex" flex_flow="row" flex_main_place="start" flex_cross_place="center"/>
     <!-- Nozzle and bed card body, landscape: the icon over the readout and
@@ -123,7 +127,9 @@
         <bind_style_if name="tg_graph_two_col"
                        cond="ui_is_portrait or temp_graph_mode eq 0 or ui_breakpoint lt 2" invert="true"/>
         <bind_style_if name="tg_graph_two_col_tiny"
-                       cond="ui_is_portrait or temp_graph_mode eq 0 or ui_breakpoint ge 2" invert="true"/>
+                       cond="ui_is_portrait or temp_graph_mode eq 0 or ui_breakpoint ne 1" invert="true"/>
+        <bind_style_if name="tg_graph_two_col_micro"
+                       cond="ui_is_portrait or temp_graph_mode eq 0 or ui_breakpoint ge 1" invert="true"/>
         <!-- Chip row: series toggle chips (choice_chip, one per series,
              lit while its series shows) on one line that scrolls sideways in
              every orientation, so the chart keeps its height. -->
@@ -158,7 +164,8 @@
         <bind_flag_if_not_eq subject="temp_graph_mode" flag="hidden" ref_value="1"/>
         <bind_style_if name="tg_strip_portrait" cond="ui_is_portrait"/>
         <bind_style_if name="tg_strip_landscape" cond="ui_is_portrait or ui_breakpoint lt 2" invert="true"/>
-        <bind_style_if name="tg_strip_landscape_tiny" cond="ui_is_portrait or ui_breakpoint ge 2" invert="true"/>
+        <bind_style_if name="tg_strip_landscape_tiny" cond="ui_is_portrait or ui_breakpoint ne 1" invert="true"/>
+        <bind_style_if name="tg_strip_landscape_micro" cond="ui_is_portrait or ui_breakpoint ge 1" invert="true"/>
 
         <!-- Structural <if>: landscape is a single column with a centered xl
              card; portrait is a row with a compact card on the left and a
@@ -252,7 +259,8 @@
         <bind_flag_if_not_eq subject="temp_graph_mode" flag="hidden" ref_value="2"/>
         <bind_style_if name="tg_strip_portrait" cond="ui_is_portrait"/>
         <bind_style_if name="tg_strip_landscape" cond="ui_is_portrait or ui_breakpoint lt 2" invert="true"/>
-        <bind_style_if name="tg_strip_landscape_tiny" cond="ui_is_portrait or ui_breakpoint ge 2" invert="true"/>
+        <bind_style_if name="tg_strip_landscape_tiny" cond="ui_is_portrait or ui_breakpoint ne 1" invert="true"/>
+        <bind_style_if name="tg_strip_landscape_micro" cond="ui_is_portrait or ui_breakpoint ge 1" invert="true"/>
 
         <if cond="ui_is_portrait eq 0">
           <!-- LANDSCAPE: the nozzle strip's shape; the bed has no tool row,
@@ -325,7 +333,8 @@
         <bind_flag_if_not_eq subject="temp_graph_mode" flag="hidden" ref_value="3"/>
         <bind_style_if name="tg_chamber_strip_portrait" cond="ui_is_portrait"/>
         <bind_style_if name="tg_strip_landscape" cond="ui_is_portrait or ui_breakpoint lt 2" invert="true"/>
-        <bind_style_if name="tg_strip_landscape_tiny" cond="ui_is_portrait or ui_breakpoint ge 2" invert="true"/>
+        <bind_style_if name="tg_strip_landscape_tiny" cond="ui_is_portrait or ui_breakpoint ne 1" invert="true"/>
+        <bind_style_if name="tg_strip_landscape_micro" cond="ui_is_portrait or ui_breakpoint ge 1" invert="true"/>
 
         <if cond="ui_is_portrait eq 0">
           <!-- LANDSCAPE: the chamber card carries everything about the heater
