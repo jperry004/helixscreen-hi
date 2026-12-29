@@ -86,7 +86,11 @@
             <bind_flag_if_eq subject="${inst}_tile_show_detail" flag="hidden" ref_value="0"/>
           </text_small>
         </lv_obj>
-        <icon src="restart" size="lg" variant="primary" clickable="false" event_bubble="true"/>
+        <!-- Any other file -->
+        <ui_button name="ps_other_file_btn"
+                   width="44" height="100%" style_pad_all="0" variant="ghost" icon="folder" icon_size="lg">
+          <event_cb trigger="clicked" callback="library_files_cb"/>
+        </ui_button>
       </lv_obj>
       <!-- Creality Hi build, micro: what is used most, as big as the tile allows -->
       <lv_obj name="ps_idle_hi_row"
